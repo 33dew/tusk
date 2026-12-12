@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use tree_sitter::{Node, Tree};
 
+use crate::eloquent;
 use crate::index::{FileContext, Index, Symbol, SymbolKind, doc_type, primary_type, text};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -14,7 +15,7 @@ pub struct Location {
 }
 
 impl Location {
-    fn of(s: &Symbol) -> Self {
+    pub(crate) fn of(s: &Symbol) -> Self {
         Self { path: s.path.as_ref().clone(), range: s.range.clone(), line: s.line }
     }
 }
@@ -64,6 +65,14 @@ pub struct Completions {
     pub replace: Range<usize>,
     pub prefix: String,
     pub items: Vec<CompletionItem>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Signature {
+    pub label: String,
+    pub params: Vec<Range<usize>>,
+    pub active: usize,
+    pub args: Range<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -192,13 +201,20 @@ impl<'a> Resolver<'a> {
                 let obj = expr.child_by_field_name("object")?;
                 let name = expr.child_by_field_name("name")?;
                 let class = self.infer(obj, depth + 1)?;
-                let m = self.index.member(&class, text(name, self.src).trim_start_matches('$'), &[SymbolKind::Property])?;
-                m.type_hint.clone()
+                let pname = text(name, self.src).trim_start_matches('$');
+                if let Some(m) = self.index.member(eloquent::base(&class), pname, &[SymbolKind::Property]) {
+                    return m.type_hint.clone();
+                }
+                eloquent::property(self.index, &class, pname).and_then(|(_, t)| t)
             }
             "member_call_expression" | "nullsafe_member_call_expression" => {
                 let obj = expr.child_by_field_name("object")?;
                 let name = expr.child_by_field_name("name")?;
                 let class = self.infer(obj, depth + 1)?;
+                if let Some((_, t)) = eloquent::method(self.index, &class, text(name, self.src), false) {
+                    return t;
+                }
+                let class = eloquent::base(&class).to_string();
                 let m = self.index.member(&class, text(name, self.src), &[SymbolKind::Method])?;
                 if m.type_hint.as_deref().map(|t| t.eq_ignore_ascii_case(m.container.as_deref().unwrap_or(""))).unwrap_or(false) {
                     return Some(class);
@@ -209,6 +225,9 @@ impl<'a> Resolver<'a> {
                 let scope = expr.child_by_field_name("scope")?;
                 let name = expr.child_by_field_name("name")?;
                 let class = self.resolve_scope_name(scope, expr)?;
+                if let Some((_, t)) = eloquent::method(self.index, &class, text(name, self.src), true) {
+                    return t;
+                }
                 let m = self.index.member(&class, text(name, self.src), &[SymbolKind::Method])?;
                 if m.type_hint.as_deref().map(|t| t.eq_ignore_ascii_case(m.container.as_deref().unwrap_or(""))).unwrap_or(false) {
                     return Some(class);
@@ -248,8 +267,8 @@ impl<'a> Resolver<'a> {
         let func = self.enclosing_function(at);
         let self_fqn = self.enclosing_class_fqn(at);
         let scope_node = func.unwrap_or(self.tree.root_node());
-        if let Some(f) = func {
-            if let Some(params) = f.child_by_field_name("parameters") {
+        if let Some(f) = func
+            && let Some(params) = f.child_by_field_name("parameters") {
                 let mut c = params.walk();
                 for p in params.named_children(&mut c) {
                     let Some(pn) = p.child_by_field_name("name") else { continue };
@@ -263,7 +282,6 @@ impl<'a> Resolver<'a> {
                     }
                 }
             }
-        }
         let mut best: Option<String> = None;
         let mut stack = vec![scope_node];
         let limit = at.start_byte();
@@ -276,21 +294,18 @@ impl<'a> Resolver<'a> {
             }
             match n.kind() {
                 "assignment_expression" => {
-                    if let (Some(l), Some(r)) = (n.child_by_field_name("left"), n.child_by_field_name("right")) {
-                        if l.kind() == "variable_name" && text(l, self.src) == name && r.end_byte() <= limit {
-                            if let Some(t) = self.infer(r, depth + 1) {
+                    if let (Some(l), Some(r)) = (n.child_by_field_name("left"), n.child_by_field_name("right"))
+                        && l.kind() == "variable_name" && text(l, self.src) == name && r.end_byte() <= limit
+                            && let Some(t) = self.infer(r, depth + 1) {
                                 best = Some(t);
                             }
-                        }
-                    }
                 }
                 "comment" => {
                     let t = text(n, self.src);
-                    if t.starts_with("/**") && t.contains(name) {
-                        if let Some(ty) = doc_type(&crate::index::clean_doc(t), "@var", Some(name)) {
+                    if t.starts_with("/**") && t.contains(name)
+                        && let Some(ty) = doc_type(&crate::index::clean_doc(t), "@var", Some(name)) {
                             best = primary_type(&ty, &self.ctx, self_fqn.as_deref());
                         }
-                    }
                 }
                 _ => {}
             }
@@ -323,6 +338,19 @@ impl<'a> Resolver<'a> {
         self.target(offset).map(|(syms, _)| syms).unwrap_or_default()
     }
 
+    pub fn label_of(&self, loc: &Location) -> String {
+        let short = |c: &str| c.rsplit('\\').next().unwrap_or(c).to_string();
+        let syms = self.index.file_symbols(&loc.path);
+        let hit = syms.iter().find(|s| s.range == loc.range && s.container.is_some()).or_else(|| syms.iter().find(|s| s.range == loc.range));
+        match hit {
+            Some(s) => match s.container.as_deref() {
+                Some(c) => format!("{}::{}", short(c), s.name),
+                None => short(&s.fqn),
+            },
+            None => loc.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+        }
+    }
+
     pub fn missing_class(&self, offset: usize) -> Option<String> {
         let mut n = self.node_at(offset)?;
         while matches!(n.parent().map(|p| p.kind()), Some("qualified_name" | "namespace_name" | "relative_name")) {
@@ -351,20 +379,16 @@ impl<'a> Resolver<'a> {
         if n.kind() == "name" && n.parent().map(|p| p.kind() == "variable_name").unwrap_or(false) {
             n = n.parent()?;
         }
-        if n.kind() == "name" {
-            if let Some(p) = n.parent() {
-                if matches!(p.kind(), "qualified_name" | "relative_name" | "namespace_name") {
+        if n.kind() == "name"
+            && let Some(p) = n.parent()
+                && matches!(p.kind(), "qualified_name" | "relative_name" | "namespace_name") {
                     n = p;
                 }
-            }
-        }
-        if n.kind() == "namespace_name" {
-            if let Some(p) = n.parent() {
-                if p.kind() == "qualified_name" {
+        if n.kind() == "namespace_name"
+            && let Some(p) = n.parent()
+                && p.kind() == "qualified_name" {
                     n = p;
                 }
-            }
-        }
         let parent = n.parent();
         let pk = parent.map(|p| p.kind()).unwrap_or("");
         let is_field = |field: &str| parent.and_then(|p| p.child_by_field_name(field)).map(|f| f.id() == n.id()).unwrap_or(false);
@@ -378,8 +402,14 @@ impl<'a> Resolver<'a> {
                 let p = parent?;
                 let name = text(n, self.src);
                 if let Some(class) = p.child_by_field_name("object").and_then(|o| self.infer(o, 0)) {
-                    if let Some(r) = one(self.index.member(&class, name, &[SymbolKind::Method])) {
+                    if let Some((m, _)) = eloquent::method(self.index, &class, name, false) {
+                        return one(Some(m));
+                    }
+                    if let Some(r) = one(self.index.member(eloquent::base(&class), name, &[SymbolKind::Method])) {
                         return Some(r);
+                    }
+                    if self.index.class(eloquent::base(&class)).is_some() {
+                        return None;
                     }
                 }
                 return Some(many(self.index.members_named(name, &[SymbolKind::Method])));
@@ -388,8 +418,14 @@ impl<'a> Resolver<'a> {
                 let p = parent?;
                 let name = text(n, self.src).trim_start_matches('$');
                 if let Some(class) = p.child_by_field_name("object").and_then(|o| self.infer(o, 0)) {
-                    if let Some(r) = one(self.index.member(&class, name, &[SymbolKind::Property])) {
+                    if let Some(r) = one(self.index.member(eloquent::base(&class), name, &[SymbolKind::Property])) {
                         return Some(r);
+                    }
+                    if let Some((loc, _)) = eloquent::property(self.index, &class, name) {
+                        return Some((vec![loc], None));
+                    }
+                    if self.index.class(eloquent::base(&class)).is_some() {
+                        return None;
                     }
                 }
                 return Some(many(self.index.members_named(name, &[SymbolKind::Property])));
@@ -397,6 +433,9 @@ impl<'a> Resolver<'a> {
             "scoped_call_expression" if is_field("name") => {
                 let p = parent?;
                 let class = self.resolve_scope_name(p.child_by_field_name("scope")?, p)?;
+                if let Some((m, _)) = eloquent::method(self.index, &class, text(n, self.src), true) {
+                    return one(Some(m));
+                }
                 return one(self.index.member(&class, text(n, self.src), &[SymbolKind::Method]));
             }
             "scoped_property_access_expression" if is_field("name") => {
@@ -496,29 +535,26 @@ impl<'a> Resolver<'a> {
     fn variable_declaration(&self, at: Node, name: &str) -> Option<Location> {
         let func = self.enclosing_function(at);
         let scope = func.unwrap_or(self.tree.root_node());
-        if let Some(f) = func {
-            if let Some(params) = f.child_by_field_name("parameters") {
+        if let Some(f) = func
+            && let Some(params) = f.child_by_field_name("parameters") {
                 let mut c = params.walk();
                 for p in params.named_children(&mut c) {
-                    if let Some(pn) = p.child_by_field_name("name") {
-                        if text(pn, self.src) == name {
+                    if let Some(pn) = p.child_by_field_name("name")
+                        && text(pn, self.src) == name {
                             return Some(self.loc(pn));
                         }
-                    }
                 }
             }
-        }
         let mut stack = vec![scope];
         let mut found: Option<Node> = None;
         while let Some(n) = stack.pop() {
             if n.start_byte() > at.start_byte() {
                 continue;
             }
-            if n.kind() == "variable_name" && text(n, self.src) == name {
-                if found.map(|f| n.start_byte() < f.start_byte()).unwrap_or(true) {
+            if n.kind() == "variable_name" && text(n, self.src) == name
+                && found.map(|f| n.start_byte() < f.start_byte()).unwrap_or(true) {
                     found = Some(n);
                 }
-            }
             let mut c = n.walk();
             for ch in n.children(&mut c) {
                 stack.push(ch);
@@ -529,6 +565,121 @@ impl<'a> Resolver<'a> {
 
     fn loc(&self, n: Node) -> Location {
         Location { path: self.path.to_path_buf(), range: n.start_byte()..n.end_byte(), line: n.start_position().row }
+    }
+
+    pub fn implementations(&self, offset: usize) -> Vec<Location> {
+        let Some((_, Some(sym))) = self.target(offset) else { return Vec::new() };
+        let (base, method) = if sym.kind.is_class_like() {
+            (sym.fqn.clone(), None)
+        } else if let (Some(c), SymbolKind::Method) = (&sym.container, sym.kind) {
+            (c.clone(), Some(sym.name.clone()))
+        } else {
+            return Vec::new();
+        };
+        let mut out: Vec<(bool, Location)> = Vec::new();
+        for c in self.index.classes() {
+            if c.fqn.eq_ignore_ascii_case(&base) || !self.index.ancestry(&c.fqn).iter().skip(1).any(|a| a.eq_ignore_ascii_case(&base)) {
+                continue;
+            }
+            match &method {
+                None => out.push((c.vendor, Location::of(c))),
+                Some(m) => {
+                    if let Some(s) = self.index.own_members(&c.fqn).iter().find(|s| s.kind == SymbolKind::Method && s.name.eq_ignore_ascii_case(m)) {
+                        out.push((c.vendor, Location::of(s)));
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.path.cmp(&b.1.path)));
+        out.into_iter().map(|(_, l)| l).collect()
+    }
+
+    pub fn signature(&self, offset: usize) -> Option<Signature> {
+        let mut n = self.tree.root_node().descendant_for_byte_range(offset, offset)?;
+        let args = loop {
+            if n.kind() == "arguments" && n.start_byte() < offset && (offset < n.end_byte() || !text(n, self.src).ends_with(')')) {
+                break n;
+            }
+            if matches!(n.kind(), "compound_statement" | "class_declaration" | "program") {
+                return None;
+            }
+            n = n.parent()?;
+        };
+        let call = args.parent()?;
+        let sym = match call.kind() {
+            "object_creation_expression" => {
+                let mut cur = call.walk();
+                let name = call.named_children(&mut cur).find(|c| matches!(c.kind(), "name" | "qualified_name"))?;
+                let fqn = self.ctx.resolve_class(text(name, self.src));
+                self.index.member(&fqn, "__construct", &[SymbolKind::Method])?.clone()
+            }
+            "function_call_expression" => self.target(call.child_by_field_name("function")?.end_byte())?.1?,
+            "member_call_expression" | "nullsafe_member_call_expression" | "scoped_call_expression" => self.target(call.child_by_field_name("name")?.start_byte())?.1?,
+            _ => return None,
+        };
+        let label = sym.detail.clone();
+        let open = label.find('(')?;
+        let mut params = Vec::new();
+        let mut depth = 0i32;
+        let mut start = open + 1;
+        let mut close = None;
+        for (i, ch) in label.char_indices().skip_while(|(i, _)| *i <= open) {
+            match ch {
+                '(' | '[' | '{' | '<' => depth += 1,
+                ')' if depth == 0 => {
+                    close = Some(i);
+                    break;
+                }
+                ')' | ']' | '}' | '>' => depth -= 1,
+                ',' if depth == 0 => {
+                    params.push(start..i);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        let close = close?;
+        if label[start..close].trim().is_empty() {
+            if !params.is_empty() {
+                params.push(start..close);
+            }
+        } else {
+            params.push(start..close);
+        }
+        let params: Vec<Range<usize>> = params
+            .into_iter()
+            .map(|r| {
+                let seg = &label[r.clone()];
+                let lead = seg.len() - seg.trim_start().len();
+                let trail = seg.len() - seg.trim_end().len();
+                r.start + lead..r.end - trail
+            })
+            .collect();
+        let mut active = 0;
+        let mut depth = 0i32;
+        let mut quote: Option<char> = None;
+        let mut prev = ' ';
+        for ch in self.src.get(args.start_byte() + 1..offset.min(self.src.len())).unwrap_or("").chars() {
+            match quote {
+                Some(q) => {
+                    if ch == q && prev != '\\' {
+                        quote = None;
+                    }
+                }
+                None => match ch {
+                    '\'' | '"' => quote = Some(ch),
+                    '(' | '[' | '{' => depth += 1,
+                    ')' | ']' | '}' => depth -= 1,
+                    ',' if depth == 0 => active += 1,
+                    _ => {}
+                },
+            }
+            prev = ch;
+        }
+        if active >= params.len() && params.last().is_some_and(|r| label[r.clone()].contains("...")) {
+            active = params.len() - 1;
+        }
+        Some(Signature { label, params, active, args: args.start_byte()..args.end_byte() })
     }
 
     pub fn hover(&self, offset: usize) -> Option<Hover> {
@@ -577,8 +728,21 @@ impl<'a> Resolver<'a> {
         if lead.ends_with("->") || lead.ends_with("?->") {
             let arrow = if lead.ends_with("?->") { lead.len() - 3 } else { lead.len() - 2 };
             if let Some(class) = self.expr_type_ending_at(arrow) {
+                out.items.extend(eloquent::completions(self.index, &class, false));
+                let class = eloquent::base(&class).to_string();
+                let inside = self
+                    .node_at(arrow.saturating_sub(1))
+                    .and_then(|n| self.enclosing_class_fqn(n))
+                    .is_some_and(|c| c.eq_ignore_ascii_case(&class) || self.index.ancestry(&c).iter().any(|a| a.eq_ignore_ascii_case(&class)));
+                let model = eloquent::is_model(self.index, &class);
                 for m in self.index.members(&class) {
                     if m.is_static && m.kind != SymbolKind::Method {
+                        continue;
+                    }
+                    if !inside && (m.visibility.as_deref().is_some_and(|v| v != "public") || m.name.starts_with("__")) {
+                        continue;
+                    }
+                    if model && !inside && m.kind == SymbolKind::Method && m.name.starts_with("scope") && m.name[5..].starts_with(char::is_uppercase) {
                         continue;
                     }
                     if matches!(m.kind, SymbolKind::Constant | SymbolKind::EnumCase) {
@@ -607,6 +771,7 @@ impl<'a> Resolver<'a> {
                 _ => Some(self.ctx.resolve_class(&scope_text)),
             };
             if let Some(class) = class {
+                out.items.extend(eloquent::completions(self.index, &class, true));
                 for m in self.index.members(&class) {
                     let ok = m.is_static || matches!(m.kind, SymbolKind::Constant | SymbolKind::EnumCase) || scope_text.eq_ignore_ascii_case("parent");
                     if ok {
@@ -692,14 +857,9 @@ impl<'a> Resolver<'a> {
                 }
             }
             let imported: HashSet<String> = self.ctx.uses.values().map(|v| v.to_ascii_lowercase()).collect();
-            let mut count = 0;
             let mut classes: Vec<&Symbol> = self.index.classes().filter(|c| c.name.to_ascii_lowercase().starts_with(&short)).collect();
             classes.sort_by_key(|c| (c.vendor, c.name.len()));
-            for c in classes {
-                if count > 300 {
-                    break;
-                }
-                count += 1;
+            for c in classes.into_iter().take(301) {
                 let ns = c.fqn.rsplit_once('\\').map(|(ns, _)| ns.to_string()).unwrap_or_default();
                 let needs_import = !prefix.contains('\\') && !ns.eq_ignore_ascii_case(&self.ctx.namespace) && !imported.contains(&c.fqn.to_ascii_lowercase()) && !ns.is_empty();
                 out.items.push(CompletionItem {
@@ -713,7 +873,13 @@ impl<'a> Resolver<'a> {
                 });
             }
         }
+        Self::dedupe(&mut out.items);
         out
+    }
+
+    fn dedupe(items: &mut Vec<CompletionItem>) {
+        let mut seen = HashSet::new();
+        items.retain(|i| seen.insert((i.label.trim_start_matches('$').to_ascii_lowercase(), i.kind == CompletionKind::Method)));
     }
 
     fn expr_type_ending_at(&self, end: usize) -> Option<String> {
@@ -848,6 +1014,30 @@ mod tests {
         let at = SERVICE.rfind("$order->customer").unwrap() + 1;
         let d = r.definition(at);
         assert_eq!(d[0].path, PathBuf::from("/p/OrderService.php"));
+    }
+
+    #[test]
+    fn signature_and_implementations() {
+        let src = "<?php\nnamespace App;\ninterface Shape { public function area(int $scale, string ...$tags): float; }\nclass Circle implements Shape { public function area(int $scale, string ...$tags): float {} }\nclass Square implements Shape { public function area(int $scale, string ...$tags): float {} }\nclass Run { public function go(Shape $s) { $s->area(2, 'a', ['x', 'y'], ); } }\n";
+        let mut idx = Index::new();
+        idx.update_file(PathBuf::from("/p/S.php"), extract(src, Arc::new(PathBuf::from("/p/S.php")), false));
+        let mut p = Parser::new();
+        p.set_language(&crate::syntax::language()).unwrap();
+        let t = p.parse(src, None).unwrap();
+        let r = Resolver::new(&t, src, &idx, Path::new("/p/S.php"));
+        let open = src.find("area(2").unwrap() + 5;
+        let sig = r.signature(open).unwrap();
+        assert_eq!(&sig.label[sig.params[0].clone()], "int $scale");
+        assert_eq!(sig.active, 0);
+        let sig = r.signature(src.find("'a'").unwrap()).unwrap();
+        assert_eq!(sig.active, 1);
+        let sig = r.signature(src.find("], )").unwrap() + 3).unwrap();
+        assert_eq!(sig.active, 1);
+        assert!(r.signature(src.find("$s->area").unwrap()).is_none());
+        let impls = r.implementations(src.find("$s->area").unwrap() + 5);
+        assert_eq!(impls.len(), 2);
+        let impls = r.implementations(src.find("Shape $s").unwrap() + 1);
+        assert_eq!(impls.len(), 2);
     }
 
     #[test]

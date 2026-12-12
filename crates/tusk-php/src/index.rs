@@ -352,11 +352,10 @@ fn walk_declarations(node: Node, src: &str, ctx: &FileContext, path: &Arc<PathBu
                     walk_declarations(body, src, ctx, path, vendor, out, &current_ns);
                 }
             }
-            "expression_statement" => {
-                if !vendor {
+            "expression_statement"
+                if !vendor => {
                     walk_declarations(n, src, ctx, path, vendor, out, &current_ns);
                 }
-            }
             _ => {}
         }
     }
@@ -481,8 +480,8 @@ fn class_like(n: Node, src: &str, ctx: &FileContext, path: &Arc<PathBuf>, vendor
                     traits: vec![],
                     vendor,
                 });
-                if mn == "__construct" {
-                    if let Some(params_node) = params_node {
+                if mn == "__construct"
+                    && let Some(params_node) = params_node {
                         let mut pc = params_node.walk();
                         for p in params_node.children(&mut pc) {
                             if p.kind() != "property_promotion_parameter" {
@@ -513,7 +512,6 @@ fn class_like(n: Node, src: &str, ctx: &FileContext, path: &Arc<PathBuf>, vendor
                             });
                         }
                     }
-                }
             }
             "property_declaration" => {
                 let ty = type_text(m.child_by_field_name("type"), src);
@@ -615,12 +613,11 @@ fn class_like(n: Node, src: &str, ctx: &FileContext, path: &Arc<PathBuf>, vendor
 fn magic_member(rest: &str, is_method: bool, fqn: &str, ctx: &FileContext, path: &Arc<PathBuf>, anchor: &Node, vendor: bool) -> Option<Symbol> {
     let mut rest = rest;
     let mut is_static = false;
-    if is_method {
-        if let Some(r) = rest.strip_prefix("static ") {
+    if is_method
+        && let Some(r) = rest.strip_prefix("static ") {
             is_static = true;
             rest = r.trim_start();
         }
-    }
     let (ty, name_part) = if is_method {
         let paren = rest.find('(')?;
         let head = rest[..paren].trim();
@@ -760,11 +757,10 @@ impl Index {
                     }
                 }
                 _ => {
-                    if let Some(c) = s.container {
-                        if let Some(v) = self.members.get_mut(&c.to_ascii_lowercase()) {
+                    if let Some(c) = s.container
+                        && let Some(v) = self.members.get_mut(&c.to_ascii_lowercase()) {
                             v.retain(|m| m.path.as_path() != path);
                         }
-                    }
                 }
             }
         }
@@ -888,7 +884,7 @@ pub fn scan(root: &Path, progress: impl Fn(usize, usize) + Sync) -> ScanResult {
         .par_iter()
         .filter_map(|(p, is_vendor)| {
             let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            if n % 200 == 0 || n == total {
+            if n.is_multiple_of(200) || n == total {
                 progress(n, total);
             }
             let meta = std::fs::metadata(p).ok()?;

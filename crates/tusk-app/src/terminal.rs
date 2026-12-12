@@ -184,12 +184,11 @@ impl Terminal {
                     self.exited = Some(status.code().unwrap_or(-1));
                     cx.emit(TerminalEvent::Exited);
                 }
-                TermEvent::Exit => {
-                    if self.exited.is_none() {
+                TermEvent::Exit
+                    if self.exited.is_none() => {
                         self.exited = Some(0);
                         cx.emit(TerminalEvent::Exited);
                     }
-                }
                 _ => {}
             }
         }

@@ -146,7 +146,7 @@ pub struct Workspace {
     pub routes_view: Option<(Entity<RoutesView>, Subscription)>,
     pub artisan_view: Option<(Entity<ArtisanView>, Subscription)>,
     palette: Option<(Entity<Palette>, Subscription)>,
-    actions: Arc<Vec<ActionEntry>>,
+    actions: std::rc::Rc<Vec<ActionEntry>>,
     pub commit_input: Entity<Editor>,
     pub search_input: Entity<Editor>,
     pub search_hits: Vec<SearchHit>,
@@ -332,7 +332,7 @@ impl Workspace {
             routes_view: None,
             artisan_view: None,
             palette: None,
-            actions: Arc::new(action_list()),
+            actions: std::rc::Rc::new(action_list()),
             commit_input,
             search_input,
             search_hits: Vec::new(),
@@ -931,11 +931,10 @@ impl Workspace {
                     *g = built;
                 }
                 for t in w.all_tabs() {
-                    if let Some(s) = t.editor.read(cx).extract_symbols() {
-                        if let Ok(mut g) = index.write() {
+                    if let Some(s) = t.editor.read(cx).extract_symbols()
+                        && let Ok(mut g) = index.write() {
                             g.update_file(t.path.clone(), s);
                         }
-                    }
                 }
                 let ms = w.indexing.as_ref().map(|i| i.started.elapsed().as_millis()).unwrap_or(0);
                 w.indexing = None;
@@ -1052,11 +1051,10 @@ impl Workspace {
         let sub = cx.subscribe_in(&editor, window, |this, ed, ev: &EditorEvent, window, cx| this.on_editor_event(ed.clone(), ev, window, cx));
         let at = self.active.map(|a| a + 1).unwrap_or(self.tabs.len()).min(self.tabs.len());
         self.tabs.insert(at, Tab { editor, path: path.clone(), _sub: sub });
-        if let Some(a) = self.active {
-            if a >= at {
+        if let Some(a) = self.active
+            && a >= at {
                 self.active = Some(a + 1);
             }
-        }
         self.refresh_git(cx);
         if activate {
             self.activate(at, window, cx);
@@ -1195,11 +1193,10 @@ impl Workspace {
             if self.hist_pos == 0 {
                 return;
             }
-            if self.hist_pos == self.history.len() {
-                if let Some(pos) = self.current_pos(cx) {
+            if self.hist_pos == self.history.len()
+                && let Some(pos) = self.current_pos(cx) {
                     self.history.push(pos);
                 }
-            }
             self.hist_pos -= 1;
         } else {
             if self.hist_pos + 1 >= self.history.len() {
@@ -1221,12 +1218,11 @@ impl Workspace {
             }
             return;
         };
-        if let Some((p, _)) = &self.palette {
-            if p.read(cx).mode == mode {
+        if let Some((p, _)) = &self.palette
+            && p.read(cx).mode == mode {
                 self.close_palette(window, cx);
                 return;
             }
-        }
         self.open_palette_inner(mode, root, window, cx);
     }
 
@@ -1581,11 +1577,10 @@ impl Workspace {
     pub fn prompt_open_folder_in(&mut self, new_window: bool, window: &mut Window, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Open".into()) });
         cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await {
-                if let Some(p) = paths.into_iter().next() {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(p) = paths.into_iter().next() {
                     let _ = this.update_in(cx, |w, window, cx| w.open_project_in(p, new_window, window, cx));
                 }
-            }
         })
         .detach();
     }
@@ -1790,7 +1785,7 @@ fn fmt_n(n: usize) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(' ');
         }
         out.push(c);

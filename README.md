@@ -29,13 +29,18 @@ Most PHP IDEs are either heavy (JVM-based) or generic editors that need a stack 
 
 ### PHP intelligence
 - Project-wide symbol index (classes, interfaces, traits, enums, functions, constants) including `vendor/`
-- Go to Definition (⌘B / ⌘-click), Find Usages, Rename Symbol
-- Context-aware completions
+- Go to Definition (⌘B / ⌘-click), Go to Implementation, Find Usages, Rename Symbol
+- When the type is unknown, a chooser lists every matching declaration instead of guessing
+- Context-aware completions and parameter hints while typing call arguments
+- Optimize Imports removes unused `use` statements and sorts the rest
 - File structure view with methods, properties and their types
 
 ### Laravel
 - ⌘-click on strings jumps to the right place: `env('KEY')` → `.env`, `config('mail.from')` → config file, `route('name')`, `view('…')`, `__('…')`, Blade `@include` and `<x-…>` components
 - Completions for config keys, translation keys, view names and route names
+- Eloquent: static calls on models, scopes, relations and columns from migrations resolve through query chains (`Book::published()->first()->author->name`)
+- Blade completes `$variables` passed from controllers (`view('…', compact(…))`, arrays, `->with()`) and `@foreach` loops
+- Path completions in `.gitignore` and other ignore files
 - Routes, Artisan commands and Eloquent models panels (models include columns read from migrations)
 - **Tinker** — a scratchpad that runs PHP inside your app and shows the result of every statement, with timings and exceptions
 - **`.env` editor** — table view with hidden secrets and a diff against `.env.example`
@@ -55,6 +60,18 @@ Most PHP IDEs are either heavy (JVM-based) or generic editors that need a stack 
 - Dark and light themes
 - Fully remappable keyboard shortcuts with conflict detection
 - Open folders by dropping them on the Dock icon or via **Open With**
+
+## Install
+
+Download `Tusk-<version>.dmg` from [Releases](https://github.com/33dew/tusk/releases) and drag Tusk to Applications. The build is a universal binary for Apple silicon and Intel.
+
+Tusk is not notarized by Apple yet, so macOS blocks the first launch. Allow it once with either:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/Tusk.app
+```
+
+or open Tusk, then go to **System Settings → Privacy & Security** and click **Open Anyway**.
 
 ## Requirements
 
@@ -80,7 +97,9 @@ Build a proper macOS app bundle (`target/release/Tusk.app`) with icon and file a
 cp -R target/release/Tusk.app /Applications/
 ```
 
-The bundle is ad-hoc signed, so it runs on the machine it was built on.
+The bundle is ad-hoc signed, so it runs on the machine it was built on. `./scripts/package-dmg.sh` then writes a `.dmg` and `.zip` to `target/dist/`.
+
+Pushing a `v*` tag runs the release workflow, which builds a universal app and publishes it on GitHub Releases.
 
 ## Keyboard shortcuts
 
@@ -92,6 +111,8 @@ The bundle is ad-hoc signed, so it runs on the machine it was built on.
 | Go to symbol | ⌥⌘O |
 | Find in files | ⇧⌘F |
 | Go to definition | ⌘B, F12, ⌘-click |
+| Go to implementation | ⌥⌘B |
+| Optimize imports | ⌃⌥O |
 | Find usages | ⌥F7 |
 | Rename symbol | ⇧F6 |
 | Split editor right | ⌥⌘\ |

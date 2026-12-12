@@ -146,8 +146,8 @@ impl Element for EditorElement {
                 e.scroll.y = e.scroll.y.clamp(px(0.), max_y);
             } else {
                 e.scroll.y = px(0.);
-                if let EditorMode::MultiLine { .. } = e.mode {
-                    if e.autoscroll {
+                if let EditorMode::MultiLine { .. } = e.mode
+                    && e.autoscroll {
                         let cy = lh * cursor_pt.row as f32;
                         if cy < e.scroll.y {
                             e.scroll.y = cy;
@@ -155,7 +155,6 @@ impl Element for EditorElement {
                             e.scroll.y = cy + lh - view_h;
                         }
                     }
-                }
             }
 
             let first_d = ((e.scroll.y - top_pad).max(px(0.)) / lh) as usize;
@@ -238,12 +237,11 @@ impl Element for EditorElement {
                     if len == 0 {
                         return;
                     }
-                    if let Some(last) = runs.last_mut() {
-                        if last.color == look.color && last.underline.map(|u| (u.color.unwrap_or(look.color), u.wavy)) == look.underline {
+                    if let Some(last) = runs.last_mut()
+                        && last.color == look.color && last.underline.map(|u| (u.color.unwrap_or(look.color), u.wavy)) == look.underline {
                             last.len += len;
                             return;
                         }
-                    }
                     runs.push(run(len, &fnt, look.color, look.underline));
                 };
                 let mut b = 0;
@@ -395,7 +393,7 @@ impl Element for EditorElement {
                 }
                 let bar_x = bounds.origin.x + gutter_w - px(12.);
                 for (row, m) in &e.git_marks {
-                    if *row < first_row || *row >= last_row + 1 || dm.hidden(*row) {
+                    if *row < first_row || *row > last_row || dm.hidden(*row) {
                         continue;
                     }
                     let y = row_y(*row);

@@ -33,7 +33,7 @@ pub fn arg_at(text: &str, offset: usize) -> Option<(Kind, std::ops::Range<usize>
 
     if let Some(tag) = line[..col].rfind("<x-") {
         let name_end = line[tag + 3..].find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '_'))).map(|i| tag + 3 + i).unwrap_or(line.len());
-        if col >= tag + 1 && col <= name_end {
+        if col > tag && col <= name_end {
             let name = &line[tag + 3..name_end];
             if !name.is_empty() || col == tag + 3 {
                 return Some((Kind::Component, ls + tag + 3..ls + name_end));
@@ -63,14 +63,13 @@ pub fn arg_at(text: &str, offset: usize) -> Option<(Kind, std::ops::Range<usize>
                 let b = b.trim_end();
                 let start = b.char_indices().rev().take_while(|(_, c)| is_chain(*c)).last().map(|(k, _)| k).unwrap_or(b.len());
                 classify(&b[start..])?
-            } else if let Some(b) = before.strip_suffix(':') {
+            } else {
+                let b = before.strip_suffix(':')?;
                 let w = b.trim_end().rsplit(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or("");
                 match w {
                     "view" | "markdown" | "html" | "text" => Kind::View,
                     _ => return None,
                 }
-            } else {
-                return None;
             };
             return Some((kind, ls + i + 1..ls + close));
         }
@@ -434,5 +433,114 @@ mod tests {
     #[test]
     fn studly_case() {
         assert_eq!(studly("order-summary"), "OrderSummary");
+    }
+}
+
+pub fn view_name(root: &Path, blade: &Path) -> Option<String> {
+    let rel = blade.strip_prefix(root.join("resources/views")).ok()?.to_string_lossy().to_string();
+    let rel = rel.strip_suffix(".blade.php")?;
+    Some(rel.replace('/', "."))
+}
+
+fn quoted(s: &str) -> Vec<String> {
+    let re = regex::Regex::new(r#"['"]([A-Za-z_]\w*)['"]"#).unwrap();
+    re.captures_iter(s).map(|c| c[1].to_string()).collect()
+}
+
+fn passed_vars(stmt: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let compact = regex::Regex::new(r"compact\(([^)]*)\)").unwrap();
+    for c in compact.captures_iter(stmt) {
+        out.extend(quoted(&c[1]));
+    }
+    let with_one = regex::Regex::new(r#"->with\(\s*['"]([A-Za-z_]\w*)['"]\s*,"#).unwrap();
+    out.extend(with_one.captures_iter(stmt).map(|c| c[1].to_string()));
+    let key = regex::Regex::new(r#"['"]([A-Za-z_]\w*)['"]\s*=>"#).unwrap();
+    for c in key.captures_iter(stmt) {
+        let at = c.get(0).map(|m| m.start()).unwrap_or(0);
+        let depth = stmt[..at].chars().fold(0i32, |d, ch| match ch {
+            '[' => d + 1,
+            ']' => d - 1,
+            _ => d,
+        });
+        if depth == 1 {
+            out.push(c[1].to_string());
+        }
+    }
+    out
+}
+
+pub fn blade_vars(root: &Path, blade: &Path, src: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let push = |name: String, from: String, out: &mut Vec<(String, String)>| {
+        if !out.iter().any(|(n, _)| *n == name) {
+            out.push((name, from));
+        }
+    };
+    if let Some(name) = view_name(root, blade) {
+        let call = regex::Regex::new(&format!(r#"(?:view|View::make|->view|Route::view)\(\s*(?:['"][^'"]*['"]\s*,\s*)?['"]{}['"]"#, regex::escape(&name))).unwrap();
+        let mut files = Vec::new();
+        walk(&root.join("app"), &mut files);
+        walk(&root.join("routes"), &mut files);
+        for f in files.iter().filter(|f| f.extension().is_some_and(|e| e == "php")) {
+            let Ok(text) = std::fs::read_to_string(f) else { continue };
+            let from = f.strip_prefix(root).unwrap_or(f).to_string_lossy().to_string();
+            for m in call.find_iter(&text) {
+                let rest = &text[m.end()..];
+                let stmt = &rest[..rest.find(';').unwrap_or(rest.len())];
+                for v in passed_vars(stmt) {
+                    push(v, from.clone(), &mut out);
+                }
+            }
+        }
+        if let Some(comp) = name.strip_prefix("components.") {
+            let class = comp
+                .split('.')
+                .map(|seg| seg.split('-').map(|w| {
+                    let mut c = w.chars();
+                    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+                }).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("/");
+            let path = root.join(format!("app/View/Components/{class}.php"));
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                let from = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().to_string();
+                let prop = regex::Regex::new(r"public\s+(?:readonly\s+)?(?:[\w\\?|]+\s+)?\$(\w+)").unwrap();
+                for c in prop.captures_iter(&text) {
+                    push(c[1].to_string(), from.clone(), &mut out);
+                }
+            }
+            push("slot".into(), "component".into(), &mut out);
+            push("attributes".into(), "component".into(), &mut out);
+        }
+    }
+    let loops = regex::Regex::new(r"@(?:foreach|forelse)\s*\(.*?\bas\s+(?:\$(\w+)\s*=>\s*)?\$(\w+)").unwrap();
+    for c in loops.captures_iter(src) {
+        if let Some(k) = c.get(1) {
+            push(k.as_str().to_string(), "@foreach".into(), &mut out);
+        }
+        push(c[2].to_string(), "@foreach".into(), &mut out);
+    }
+    if src.contains("@foreach") || src.contains("@forelse") {
+        push("loop".into(), "@foreach".into(), &mut out);
+    }
+    push("errors".into(), "Laravel".into(), &mut out);
+    let any = regex::Regex::new(r"\$([A-Za-z_]\w*)").unwrap();
+    for c in any.captures_iter(src) {
+        push(c[1].to_string(), "this view".into(), &mut out);
+    }
+    out
+}
+
+#[cfg(test)]
+mod blade_tests {
+    use super::*;
+
+    #[test]
+    fn view_arguments() {
+        let v = passed_vars(", compact('books', \"total\"))->with('title', 'x')->with(['page' => 1, 'f' => ['q' => 2]])");
+        assert_eq!(v, vec!["books", "total", "title", "page", "f"]);
+        let v = passed_vars(", ['book' => $book, 'related' => $book->related()->get()])");
+        assert_eq!(v, vec!["book", "related"]);
     }
 }

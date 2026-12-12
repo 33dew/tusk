@@ -85,7 +85,7 @@ fn main() {
         cx.spawn(async move |cx| {
             use futures::StreamExt;
             while let Some(urls) = url_rx.next().await {
-                let _ = cx.update(|cx| open_paths(urls, cx));
+                cx.update(|cx| open_paths(urls, cx));
             }
         })
         .detach();
@@ -110,6 +110,17 @@ fn main() {
                     MenuItem::separator(),
                     MenuItem::action("Close Tab", actions::CloseTab),
                     MenuItem::action("Close Project", actions::CloseProject),
+                ],
+            },
+            Menu {
+                name: "Code".into(),
+                disabled: false,
+                items: vec![
+                    MenuItem::action("Go to Definition", actions::GoToDefinition),
+                    MenuItem::action("Go to Implementation", actions::GoToImplementation),
+                    MenuItem::separator(),
+                    MenuItem::action("Optimize Imports", actions::OptimizeImports),
+                    MenuItem::action("Show Completions", actions::ShowCompletions),
                 ],
             },
             Menu {
@@ -151,7 +162,7 @@ fn main() {
         } else {
             cx.spawn(async move |cx| {
                 cx.background_executor().timer(std::time::Duration::from_millis(300)).await;
-                let _ = cx.update(|cx| {
+                cx.update(|cx| {
                     if cx.windows().is_empty() {
                         open_window(None, cx);
                     }

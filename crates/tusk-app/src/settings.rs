@@ -119,6 +119,8 @@ impl SettingsView {
             ("Editor: Find", "editor::Find"),
             ("Editor: Replace", "editor::FindReplace"),
             ("Editor: Go to Definition", "editor::GoToDefinition"),
+            ("Editor: Go to Implementation", "editor::GoToImplementation"),
+            ("Editor: Optimize Imports", "editor::OptimizeImports"),
             ("Editor: Show Completions", "editor::ShowCompletions"),
             ("Editor: Toggle Comment", "editor::ToggleComment"),
             ("Editor: Duplicate Line", "editor::DuplicateLine"),

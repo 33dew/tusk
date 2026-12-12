@@ -460,7 +460,7 @@ mod tests {
 
     #[test]
     fn parses_status_v2() {
-        let raw = "# branch.oid abc\0# branch.head feature/x\0# branch.upstream origin/feature/x\0# branch.ab +2 -1\01 M. N... 100644 100644 100644 a b app/A.php\01 .M N... 100644 100644 100644 a b app/B.php\02 R. N... 100644 100644 100644 a b R100 app/New.php\0app/Old.php\0? notes.md\0";
+        let raw = "# branch.oid abc\0# branch.head feature/x\0# branch.upstream origin/feature/x\0# branch.ab +2 -1\x001 M. N... 100644 100644 100644 a b app/A.php\x001 .M N... 100644 100644 100644 a b app/B.php\x002 R. N... 100644 100644 100644 a b R100 app/New.php\0app/Old.php\0? notes.md\0";
         let s = parse_status(raw);
         assert_eq!(s.branch.as_deref(), Some("feature/x"));
         assert_eq!((s.ahead, s.behind), (2, 1));

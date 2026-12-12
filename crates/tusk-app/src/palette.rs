@@ -78,7 +78,7 @@ pub struct Palette {
     root: PathBuf,
     files: Arc<Vec<String>>,
     recent: Vec<String>,
-    actions: Arc<Vec<ActionEntry>>,
+    actions: std::rc::Rc<Vec<ActionEntry>>,
     index: Arc<RwLock<Index>>,
     branches: Vec<String>,
     current_branch: Option<String>,
@@ -102,7 +102,7 @@ pub struct PaletteInit {
     pub root: PathBuf,
     pub files: Arc<Vec<String>>,
     pub recent: Vec<String>,
-    pub actions: Arc<Vec<ActionEntry>>,
+    pub actions: std::rc::Rc<Vec<ActionEntry>>,
     pub index: Arc<RwLock<Index>>,
     pub branches: Vec<String>,
     pub current_branch: Option<String>,
@@ -295,7 +295,7 @@ impl Palette {
             }
         }
         if !q.is_empty() {
-            out.sort_by(|a, b| b.0.cmp(&a.0));
+            out.sort_by_key(|o| std::cmp::Reverse(o.0));
         }
         out.into_iter().map(|(_, i)| i).collect()
     }

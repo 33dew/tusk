@@ -39,7 +39,7 @@ impl Editor {
         self.completion = None;
         self.buffer.break_undo_group();
         let mut all: Vec<(bool, Selection)> = std::iter::once((true, self.sel)).chain(self.extra.drain(..).map(|s| (false, s))).collect();
-        all.sort_by(|a, b| b.1.start().cmp(&a.1.start()));
+        all.sort_by_key(|s| std::cmp::Reverse(s.1.start()));
         let mark = self.buffer.undo_mark();
         let mut done: Vec<(bool, Selection)> = Vec::new();
         for (is_primary, s) in all {

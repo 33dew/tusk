@@ -189,7 +189,7 @@ pub fn jetbrains_recent() -> Vec<PathBuf> {
         .map(|e| e.path().join("options/recentProjects.xml"))
         .filter_map(|p| Some((p.metadata().ok()?.modified().ok()?, p)))
         .collect();
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|f| std::cmp::Reverse(f.0));
     let Some((_, file)) = files.first() else { return Vec::new() };
     jetbrains_parse(&std::fs::read_to_string(file).unwrap_or_default(), &home)
 }
@@ -205,12 +205,12 @@ pub fn jetbrains_parse(xml: &str, home: &Path) -> Vec<PathBuf> {
             (t, PathBuf::from(p))
         })
         .collect();
-    out.sort_by(|a, b| b.0.cmp(&a.0));
+    out.sort_by_key(|o| std::cmp::Reverse(o.0));
     out.into_iter().map(|(_, p)| p).filter(|p| p.is_dir()).collect()
 }
 
 pub fn project_initials(name: &str) -> String {
-    let parts: Vec<&str> = name.split(|c: char| c == '-' || c == '_' || c == ' ' || c == '.').filter(|s| !s.is_empty()).collect();
+    let parts: Vec<&str> = name.split(['-', '_', ' ', '.']).filter(|s| !s.is_empty()).collect();
     let s: String = if parts.len() >= 2 {
         parts.iter().take(2).filter_map(|p| p.chars().next()).collect()
     } else {

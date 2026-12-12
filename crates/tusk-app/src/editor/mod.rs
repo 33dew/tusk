@@ -55,6 +55,7 @@ struct CompletionState {
     selected: usize,
     replace_start: usize,
     mode: CompletionMode,
+    targets: Vec<Location>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -62,6 +63,7 @@ enum CompletionMode {
     Php,
     Laravel,
     Path,
+    Goto,
 }
 
 struct HoverState {
@@ -81,6 +83,8 @@ pub(crate) struct Layout {
     pub cursor: Option<Point<Pixels>>,
     pub scrollbar_x: Option<Pixels>,
 }
+
+type LexSpans = Arc<Vec<(Range<usize>, tusk_php::Kind)>>;
 
 pub struct Editor {
     pub focus: FocusHandle,
@@ -102,6 +106,7 @@ pub struct Editor {
     pub index: Option<Arc<RwLock<Index>>>,
     completion: Option<CompletionState>,
     hover: Option<HoverState>,
+    signature: Option<tusk_php::Signature>,
     hover_task: Option<Task<()>>,
     hover_anchor: Option<usize>,
     diag_hover: Option<(Vec<Diagnostic>, Point<Pixels>)>,
@@ -127,7 +132,7 @@ pub struct Editor {
     pub(crate) folds: Vec<(usize, usize)>,
     pub(crate) foldable: Vec<(usize, usize)>,
     lang: Option<lexer::Lang>,
-    lex_cache: std::cell::RefCell<(u64, Arc<Vec<(Range<usize>, tusk_php::Kind)>>)>,
+    lex_cache: std::cell::RefCell<(u64, LexSpans)>,
     pub lenient: bool,
     pub breakpoints: Vec<usize>,
     pub exec_row: Option<usize>,
@@ -168,6 +173,7 @@ impl Editor {
             index: None,
             completion: None,
             hover: None,
+            signature: None,
             hover_task: None,
             hover_anchor: None,
             diag_hover: None,
@@ -392,6 +398,9 @@ impl Editor {
         self.autoscroll = true;
         self.cursor_visible = true;
         self.hover = None;
+        if self.signature.is_some() {
+            self.refresh_signature();
+        }
         if self.find.is_some() {
             self.recompute_find(cx);
         }
@@ -407,10 +416,12 @@ impl Editor {
         self.autoscroll = true;
         self.cursor_visible = true;
         self.buffer.break_undo_group();
-        if let Some(c) = &self.completion {
-            if self.sel.head < c.replace_start || !self.sel.is_empty() {
+        if let Some(c) = &self.completion
+            && (self.sel.head < c.replace_start || !self.sel.is_empty()) {
                 self.completion = None;
             }
+        if self.signature.is_some() {
+            self.refresh_signature();
         }
         cx.emit(EditorEvent::CursorMoved);
         cx.notify();
@@ -554,26 +565,24 @@ impl Editor {
         if self.multi(window, cx, |e, w, cx| e.move_up(&MoveUp, w, cx)) {
             return;
         }
-        if let Some(c) = self.completion.as_mut() {
-            if !c.filtered.is_empty() {
+        if let Some(c) = self.completion.as_mut()
+            && !c.filtered.is_empty() {
                 c.selected = if c.selected == 0 { c.filtered.len() - 1 } else { c.selected - 1 };
                 cx.notify();
                 return;
             }
-        }
         self.vertical(-1, false, cx);
     }
     fn move_down(&mut self, _: &MoveDown, window: &mut Window, cx: &mut Context<Self>) {
         if self.multi(window, cx, |e, w, cx| e.move_down(&MoveDown, w, cx)) {
             return;
         }
-        if let Some(c) = self.completion.as_mut() {
-            if !c.filtered.is_empty() {
+        if let Some(c) = self.completion.as_mut()
+            && !c.filtered.is_empty() {
                 c.selected = (c.selected + 1) % c.filtered.len();
                 cx.notify();
                 return;
             }
-        }
         self.vertical(1, false, cx);
     }
     fn select_left(&mut self, _: &SelectLeft, window: &mut Window, cx: &mut Context<Self>) {
@@ -721,18 +730,17 @@ impl Editor {
         let line = self.buffer.line(p.row);
         let before = &line[..p.column];
         if !before.is_empty() && before.chars().all(|c| c == ' ') && self.mode == EditorMode::Full {
-            let n = if before.len() % 4 == 0 { 4 } else { before.len() % 4 };
+            let n = if before.len().is_multiple_of(4) { 4 } else { before.len() % 4 };
             self.replace(head - n..head, "", EditKind::Delete, cx);
             return;
         }
         let prev = self.buffer.char_before(head);
         let next = self.buffer.char_at(head);
-        if let (Some(a), Some(b)) = (prev, next) {
-            if matches!((a, b), ('(', ')') | ('[', ']') | ('{', '}') | ('"', '"') | ('\'', '\'')) {
+        if let (Some(a), Some(b)) = (prev, next)
+            && matches!((a, b), ('(', ')') | ('[', ']') | ('{', '}') | ('"', '"') | ('\'', '\'')) {
                 self.replace(head - 1..head + 1, "", EditKind::Delete, cx);
                 return;
             }
-        }
         let to = self.buffer.prev_boundary(head);
         self.replace(to..head, "", EditKind::Delete, cx);
         self.update_completion(cx);
@@ -1094,7 +1102,7 @@ impl Editor {
     }
 
     fn escape(&mut self, _: &Escape, _: &mut Window, cx: &mut Context<Self>) {
-        if self.completion.take().is_some() || self.hover.take().is_some() {
+        if self.completion.take().is_some() || self.hover.take().is_some() || self.signature.take().is_some() {
             cx.notify();
             return;
         }
@@ -1181,11 +1189,12 @@ impl Editor {
 
     pub fn go_to_definition_at(&mut self, offset: usize, cx: &mut Context<Self>) {
         let locs = self.resolver_run(|r| r.definition(offset)).unwrap_or_default();
+        if locs.len() > 1 {
+            self.choose_declaration(offset, locs, cx);
+            return;
+        }
         match locs.first() {
             Some(loc) => {
-                if locs.len() > 1 {
-                    cx.emit(EditorEvent::Status(format!("{} candidates, opened the first one", locs.len())));
-                }
                 if Some(&loc.path) == self.path.as_ref() {
                     let r = loc.range.clone();
                     self.select_range(r.start..r.start, cx);
@@ -1208,6 +1217,98 @@ impl Editor {
                 }
             },
         }
+    }
+
+    fn choose_declaration(&mut self, offset: usize, locs: Vec<Location>, cx: &mut Context<Self>) {
+        let root = crate::laravel_nav::project_root(self.path.as_deref().unwrap_or(std::path::Path::new("")));
+        let mut locs = locs;
+        locs.sort_by_key(|l| l.path.components().any(|c| c.as_os_str() == "vendor"));
+        let labels = self.resolver_run(|r| locs.iter().map(|l| r.label_of(l)).collect::<Vec<_>>()).unwrap_or_default();
+        let items: Vec<CompletionItem> = locs
+            .iter()
+            .zip(labels)
+            .map(|(l, label)| {
+                let rel = root.as_deref().and_then(|r| l.path.strip_prefix(r).ok()).unwrap_or(&l.path).to_string_lossy().to_string();
+                let rel = match rel.strip_prefix("vendor/") {
+                    Some(v) => {
+                        let pkg: Vec<&str> = v.splitn(3, '/').collect();
+                        let file = rel.rsplit('/').next().unwrap_or(&rel);
+                        if pkg.len() == 3 { format!("{}/{} · {file}", pkg[0], pkg[1]) } else { rel.clone() }
+                    }
+                    None => rel,
+                };
+                CompletionItem {
+                    insert: String::new(),
+                    label,
+                    kind: CompletionKind::Method,
+                    detail: format!("{rel}:{}", l.line + 1),
+                    doc: None,
+                    source: String::new(),
+                    auto_import: None,
+                }
+            })
+            .collect();
+        self.select_range(offset..offset, cx);
+        self.completion = Some(CompletionState { items, filtered: Vec::new(), selected: 0, replace_start: offset, mode: CompletionMode::Goto, targets: locs });
+        self.filter_completion();
+        cx.emit(EditorEvent::Status("Type unknown here, choose a declaration".into()));
+        cx.notify();
+    }
+
+    fn go_to_implementation(&mut self, _: &GoToImplementation, _: &mut Window, cx: &mut Context<Self>) {
+        let h = self.sel.head;
+        let locs = self.resolver_run(|r| r.implementations(h)).unwrap_or_default();
+        match locs.len() {
+            0 => cx.emit(EditorEvent::Status("No implementations found".into())),
+            1 => cx.emit(EditorEvent::OpenLocation(locs[0].clone())),
+            n => {
+                self.choose_declaration(h, locs, cx);
+                cx.emit(EditorEvent::Status(format!("{n} implementations")));
+            }
+        }
+    }
+
+    fn optimize_imports(&mut self, _: &OptimizeImports, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(Some((range, new))) = self.doc.as_ref().and_then(|d| d.tree()).map(|t| tusk_php::imports::optimize(t, &self.text)) else {
+            cx.emit(EditorEvent::Status("Imports are already optimized".into()));
+            return;
+        };
+        let head = self.sel.head;
+        let removed = range.len() as isize - new.len() as isize;
+        let head = if head >= range.end { (head as isize - removed).max(0) as usize } else if head > range.start { range.start } else { head };
+        self.replace_with_sel(vec![(range, new)], Selection::caret(head), EditKind::Other, cx);
+        cx.emit(EditorEvent::Status("Imports optimized".into()));
+    }
+
+    fn refresh_signature(&mut self) {
+        let head = self.sel.head;
+        self.signature = if self.is_php() && self.sel.is_empty() { self.resolver_run(|r| r.signature(head)).flatten() } else { None };
+    }
+
+    fn blade_var_completion(&mut self, cx: &mut Context<Self>) -> bool {
+        let head = self.sel.head;
+        let before = &self.text[..head];
+        let word = before.chars().rev().take_while(|c| is_ident(*c)).count();
+        let start = head - word;
+        if !before[..start].ends_with('$') {
+            return false;
+        }
+        let (Some(path), Some(root)) = (self.path.clone(), self.path.as_deref().and_then(crate::laravel_nav::project_root)) else { return false };
+        let items: Vec<CompletionItem> = crate::laravel_nav::blade_vars(&root, &path, &self.text)
+            .into_iter()
+            .filter(|(n, _)| !(word > 0 && before[start..].eq(n.as_str())))
+            .map(|(n, src)| CompletionItem { insert: format!("${n}"), label: format!("${n}"), kind: CompletionKind::Variable, detail: String::new(), doc: None, source: src, auto_import: None })
+            .collect();
+        if items.is_empty() {
+            return false;
+        }
+        self.completion = Some(CompletionState { items, filtered: Vec::new(), selected: 0, replace_start: start - 1, mode: CompletionMode::Laravel, targets: Vec::new() });
+        self.filter_completion();
+        if self.completion.as_ref().is_some_and(|c| c.filtered.is_empty()) {
+            self.completion = None;
+        }
+        cx.notify();
+        true
     }
 
     fn go_to_definition(&mut self, _: &GoToDefinition, _: &mut Window, cx: &mut Context<Self>) {
@@ -1238,7 +1339,7 @@ impl Editor {
         if items.is_empty() {
             return false;
         }
-        self.completion = Some(CompletionState { items, filtered: Vec::new(), selected: 0, replace_start: range.start, mode: CompletionMode::Laravel });
+        self.completion = Some(CompletionState { items, filtered: Vec::new(), selected: 0, replace_start: range.start, mode: CompletionMode::Laravel, targets: Vec::new() });
         self.filter_completion();
         if !explicit && self.completion.as_ref().map(|c| c.filtered.is_empty()).unwrap_or(true) {
             self.completion = None;
@@ -1266,7 +1367,7 @@ impl Editor {
                 })
                 .collect();
             if !items.is_empty() {
-                self.completion = Some(CompletionState { items, filtered: Vec::new(), selected: 0, replace_start: head - q.partial_len, mode: CompletionMode::Path });
+                self.completion = Some(CompletionState { items, filtered: Vec::new(), selected: 0, replace_start: head - q.partial_len, mode: CompletionMode::Path, targets: Vec::new() });
                 self.filter_completion();
                 if !explicit && self.completion.as_ref().is_some_and(|c| c.filtered.is_empty()) {
                     self.completion = None;
@@ -1294,7 +1395,7 @@ impl Editor {
             cx.notify();
             return;
         }
-        self.completion = Some(CompletionState { items: c.items, filtered: Vec::new(), selected: 0, replace_start: c.replace.start, mode: CompletionMode::Php });
+        self.completion = Some(CompletionState { items: c.items, filtered: Vec::new(), selected: 0, replace_start: c.replace.start, mode: CompletionMode::Php, targets: Vec::new() });
         self.filter_completion();
         if !explicit && self.completion.as_ref().map(|c| c.filtered.is_empty()).unwrap_or(true) {
             self.completion = None;
@@ -1350,6 +1451,13 @@ impl Editor {
 
     fn update_completion(&mut self, cx: &mut Context<Self>) {
         let Some(c) = &self.completion else { return };
+        if c.mode == CompletionMode::Goto {
+            if self.sel.head != c.replace_start || !self.sel.is_empty() {
+                self.completion = None;
+                cx.notify();
+            }
+            return;
+        }
         if c.mode == CompletionMode::Path {
             self.path_completion(false, cx);
             return;
@@ -1377,12 +1485,19 @@ impl Editor {
     fn accept_completion(&mut self, cx: &mut Context<Self>) {
         let Some(c) = self.completion.take() else { return };
         let Some((i, _)) = c.filtered.get(c.selected) else { return };
+        if c.mode == CompletionMode::Goto {
+            if let Some(loc) = c.targets.get(*i) {
+                cx.emit(EditorEvent::OpenLocation(loc.clone()));
+            }
+            cx.notify();
+            return;
+        }
         let item = c.items[*i].clone();
         let head = self.sel.head;
         let mut end = head;
         while let Some(ch) = self.buffer.char_at(end) {
             let extra = match c.mode {
-                CompletionMode::Php => false,
+                CompletionMode::Php | CompletionMode::Goto => false,
                 CompletionMode::Laravel => matches!(ch, '.' | '-' | '/' | ':'),
                 CompletionMode::Path => crate::path_complete::is_path_char(ch) && ch != '/',
             };
@@ -1404,12 +1519,11 @@ impl Editor {
         }
         let mut changes = vec![(c.replace_start..end, insert.clone())];
         let mut shift = 0;
-        if let Some(fqn) = item.auto_import.as_ref() {
-            if let Some((at, text)) = self.use_insertion(fqn) {
+        if let Some(fqn) = item.auto_import.as_ref()
+            && let Some((at, text)) = self.use_insertion(fqn) {
                 shift = text.len();
                 changes.push((at..at, text));
             }
-        }
         let caret = c.replace_start + insert.len() - caret_back + shift;
         self.replace_with_sel(changes, Selection::caret(caret), EditKind::Other, cx);
         if c.mode == CompletionMode::Path && insert.ends_with('/') {
@@ -1502,11 +1616,10 @@ impl Editor {
         }
         let kind = if single_char { EditKind::Insert } else { EditKind::Other };
         self.replace(range, text, kind, cx);
-        if let Some(ch) = text.chars().last() {
-            if single_char {
+        if let Some(ch) = text.chars().last()
+            && single_char {
                 self.after_typed(ch, cx);
             }
-        }
     }
 
     fn after_typed(&mut self, ch: char, cx: &mut Context<Self>) {
@@ -1527,6 +1640,16 @@ impl Editor {
         }
         if (ch == '\'' || ch == '"' || ch == '-' || ch == '.' || is_ident(ch)) && self.laravel_completion(false, cx) {
             return;
+        }
+        if self.lang == Some(lexer::Lang::Blade) && (ch == '$' || is_ident(ch)) && self.completion.is_none() && self.blade_var_completion(cx) {
+            return;
+        }
+        if self.is_php() && matches!(ch, '(' | ',' | ')') {
+            let had = self.signature.clone();
+            self.refresh_signature();
+            if had != self.signature {
+                cx.notify();
+            }
         }
         if !self.is_php() {
             return;
@@ -1574,9 +1697,9 @@ impl Editor {
         window.focus(&self.focus, cx);
         self.hover = None;
         self.diag_hover = None;
-        if let Some(l) = &self.layout {
-            if let Some(sx) = l.scrollbar_x {
-                if ev.position.x >= sx {
+        if let Some(l) = &self.layout
+            && let Some(sx) = l.scrollbar_x
+                && ev.position.x >= sx {
                     let frac = ((ev.position.y - l.bounds.origin.y) / l.bounds.size.height).clamp(0., 1.);
                     let total = l.line_height * self.buffer.line_count() as f32;
                     self.scroll.y = (total * frac - l.bounds.size.height / 2.).max(px(0.));
@@ -1584,8 +1707,6 @@ impl Editor {
                     cx.notify();
                     return;
                 }
-            }
-        }
         if let Some(l) = &self.layout
             && self.mode == EditorMode::Full
         {
@@ -1808,6 +1929,7 @@ impl Editor {
         if c.filtered.is_empty() {
             return None;
         }
+        let goto = c.mode == CompletionMode::Goto;
         let pos = self.layout.as_ref()?.cursor?;
         let t = cx.theme().clone();
         let lh = self.line_height;
@@ -1905,11 +2027,34 @@ impl Editor {
                     .border_color(t.line)
                     .text_size(px(11.5))
                     .text_color(t.tx3)
-                    .child(div().flex().gap(px(4.)).items_center().child(kbd("↵", cx)).child("insert"))
-                    .child(div().flex().gap(px(4.)).items_center().child(kbd("⇥", cx)).child("replace"))
+                    .child(div().flex().gap(px(4.)).items_center().child(kbd("↵", cx)).child(if goto { "open" } else { "insert" }))
+                    .when(!goto, |d| d.child(div().flex().gap(px(4.)).items_center().child(kbd("⇥", cx)).child("replace")))
                     .child(div().flex().gap(px(4.)).items_center().child(kbd("esc", cx)).child("close")),
             );
         Some(deferred(anchored().position(point(pos.x - px(36.), pos.y + lh + px(2.))).child(pop)).with_priority(1))
+    }
+
+    fn render_signature(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let sig = self.signature.as_ref()?;
+        let pos = self.layout.as_ref()?.cursor?;
+        let t = cx.theme().clone();
+        let active = sig.params.get(sig.active).cloned();
+        let hl = active.map(|r| (r, gpui::HighlightStyle { color: Some(t.ac), font_weight: Some(FontWeight::BOLD), ..Default::default() }));
+        let text = gpui::StyledText::new(sig.label.clone()).with_highlights(hl);
+        let pop = div()
+            .max_w(px(640.))
+            .px(px(10.))
+            .py(px(5.))
+            .bg(t.bg3)
+            .rounded(px(6.))
+            .border_1()
+            .border_color(t.line2)
+            .shadow(t.shadow())
+            .font_family(MONO_FONT)
+            .text_size(px(12.))
+            .text_color(t.tx2)
+            .child(text);
+        Some(deferred(anchored().anchor(gpui::Anchor::BottomLeft).position(point(pos.x - px(12.), pos.y - px(4.))).child(pop)).with_priority(1))
     }
 
     fn render_hover(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
@@ -2100,6 +2245,7 @@ impl Render for Editor {
         let entity: Entity<Editor> = cx.entity();
         let completion = self.render_completion(cx);
         let hover = self.render_hover(cx);
+        let signature = self.render_signature(cx);
         let full = self.mode == EditorMode::Full;
         let find = if full { self.render_find(cx) } else { None };
         if full && let Some(s) = cx.try_global::<crate::settings::Settings>() {
@@ -2159,6 +2305,8 @@ impl Render for Editor {
             .on_action(cx.listener(Self::move_line_up))
             .on_action(cx.listener(Self::move_line_down))
             .on_action(cx.listener(Self::go_to_definition))
+            .on_action(cx.listener(Self::go_to_implementation))
+            .on_action(cx.listener(Self::optimize_imports))
             .on_action(cx.listener(Self::show_completions))
             .on_action(cx.listener(Self::escape))
             .on_action(cx.listener(Self::save_action))
@@ -2193,6 +2341,7 @@ impl Render for Editor {
             .child(EditorElement::new(entity))
             .children(completion)
             .children(hover)
+            .children(signature)
             .children(find)
     }
 }

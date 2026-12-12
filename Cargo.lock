@@ -5059,6 +5059,7 @@ version = "0.1.0"
 dependencies = [
  "ignore",
  "rayon",
+ "regex",
  "tree-sitter",
  "tree-sitter-php",
 ]

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
@@ -267,7 +267,7 @@ pub fn listen(port: u16, root: PathBuf, rt: Runtime, breakpoints: BTreeMap<PathB
     Handle { cmds: ctx, events: erx }
 }
 
-fn session(stream: TcpStream, root: &PathBuf, rt: &Runtime, bps: &mut BTreeMap<PathBuf, Vec<usize>>, crx: &Receiver<Cmd>, etx: &Sender<Event>) -> std::io::Result<()> {
+fn session(stream: TcpStream, root: &Path, rt: &Runtime, bps: &mut BTreeMap<PathBuf, Vec<usize>>, crx: &Receiver<Cmd>, etx: &Sender<Event>) -> std::io::Result<()> {
     let writer = stream.try_clone()?;
     let mut c = Conn { reader: BufReader::new(stream), writer, tx: 0 };
     let init = read_packet(&mut c.reader)?;

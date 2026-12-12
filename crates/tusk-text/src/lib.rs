@@ -347,7 +347,7 @@ impl Buffer {
     }
 
     pub fn edit_many(&mut self, mut changes: Vec<(Range<usize>, String)>, before: Selection, after: Selection, kind: EditKind) {
-        changes.sort_by(|a, b| b.0.start.cmp(&a.0.start));
+        changes.sort_by_key(|c| std::cmp::Reverse(c.0.start));
         let mut applied = Vec::new();
         for (range, text) in changes {
             let start = self.clip(range.start);
@@ -539,10 +539,8 @@ mod tests {
     #[test]
     fn typing_groups_and_undo() {
         let mut b = Buffer::new("");
-        let mut pos = 0;
-        for ch in ["a", "b", "c"] {
+        for (pos, ch) in ["a", "b", "c"].into_iter().enumerate() {
             b.edit(pos..pos, ch, Selection::caret(pos), Selection::caret(pos + 1), EditKind::Insert);
-            pos += 1;
         }
         assert_eq!(b.text(), "abc");
         assert!(b.is_dirty());

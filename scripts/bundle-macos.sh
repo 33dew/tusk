@@ -4,12 +4,14 @@ set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
-VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+VERSION=${VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)}
 BUILD=$(date +%Y%m%d%H%M)
 OUT="$ROOT/target/release"
 APP="$OUT/Tusk.app"
 
-cargo build --release -p tusk-app
+if [ -z "${SKIP_BUILD:-}" ]; then
+    cargo build --release -p tusk-app
+fi
 
 if [ ! -f assets/app/icon.png ]; then
     swift scripts/make-icon.swift assets/app/icon.png
