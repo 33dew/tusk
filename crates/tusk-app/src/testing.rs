@@ -936,6 +936,7 @@ impl Render for TestsView {
                             let on = selected == Some(row);
                             let base = div()
                                 .id(("trow", i))
+                                .w_full()
                                 .flex()
                                 .items_center()
                                 .gap(px(7.))

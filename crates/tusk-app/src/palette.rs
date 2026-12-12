@@ -448,6 +448,7 @@ impl Render for Palette {
                         };
                         div()
                             .id(i)
+                            .w_full()
                             .flex()
                             .items_center()
                             .gap(px(10.))

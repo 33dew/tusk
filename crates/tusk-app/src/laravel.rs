@@ -602,6 +602,7 @@ impl Render for RoutesView {
                             let miss = missing[i];
                             div()
                                 .id(("route", i))
+                                .w_full()
                                 .flex()
                                 .items_center()
                                 .gap(px(12.))
@@ -1387,6 +1388,7 @@ impl Render for ArtisanView {
                         .map(|ri| match &rows[ri] {
                             Row::Header(h) => div()
                                 .id(("ah", ri))
+                                .w_full()
                                 .flex()
                                 .items_end()
                                 .h(px(28.))
@@ -1402,6 +1404,7 @@ impl Render for ArtisanView {
                                 let name = &cmds[i];
                                 div()
                                     .id(("ac", ri))
+                                    .w_full()
                                     .flex()
                                     .flex_col()
                                     .justify_center()

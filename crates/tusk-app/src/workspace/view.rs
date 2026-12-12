@@ -628,6 +628,7 @@ impl Workspace {
                         let file_icon_color = if r.is_dir { t.tx3 } else { t.file_color(&r.name, false) };
                         div()
                             .id(i)
+                            .w_full()
                             .flex()
                             .items_center()
                             .gap(px(6.))
@@ -824,6 +825,7 @@ impl Workspace {
                             };
                             div()
                                 .id(i)
+                                .w_full()
                                 .flex()
                                 .items_center()
                                 .gap(px(6.))
@@ -846,6 +848,7 @@ impl Workspace {
                             let hi = *h;
                             div()
                                 .id(i)
+                                .w_full()
                                 .flex()
                                 .items_center()
                                 .gap(px(8.))

@@ -319,6 +319,28 @@ impl<'a> Resolver<'a> {
         self.target(offset).map(|(syms, _)| syms).unwrap_or_default()
     }
 
+    pub fn missing_class(&self, offset: usize) -> Option<String> {
+        let mut n = self.node_at(offset)?;
+        while matches!(n.parent().map(|p| p.kind()), Some("qualified_name" | "namespace_name" | "relative_name")) {
+            n = n.parent()?;
+        }
+        if !matches!(n.kind(), "name" | "qualified_name" | "relative_name") {
+            return None;
+        }
+        let pk = n.parent().map(|p| p.kind()).unwrap_or("");
+        let fqn = match pk {
+            "namespace_use_clause" => text(n, self.src).trim_start_matches('\\').to_string(),
+            "base_clause" | "class_interface_clause" | "named_type" | "object_creation_expression" | "scoped_call_expression"
+            | "class_constant_access_expression" | "scoped_property_access_expression" | "use_declaration" | "attribute"
+            | "binary_expression" | "catch_clause" | "type_list" => self.ctx.resolve_class(text(n, self.src)),
+            _ => return None,
+        };
+        if fqn.is_empty() || self.index.class(&fqn).is_some() {
+            return None;
+        }
+        Some(fqn)
+    }
+
     fn target(&self, offset: usize) -> Option<(Vec<Location>, Option<Symbol>)> {
         let node = self.node_at(offset)?;
         let mut n = node;

@@ -1012,6 +1012,7 @@ impl Render for ModelsView {
                     .map(|ri| match rows[ri] {
                         Row::Header(h) => div()
                             .id(("mh", ri))
+                            .w_full()
                             .flex()
                             .items_end()
                             .gap(px(6.))
@@ -1028,6 +1029,7 @@ impl Render for ModelsView {
                             let (name, table, has_table) = &names[i];
                             div()
                                 .id(("mr", ri))
+                                .w_full()
                                 .flex()
                                 .items_center()
                                 .gap(px(8.))

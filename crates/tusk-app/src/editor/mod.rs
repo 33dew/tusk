@@ -1189,7 +1189,16 @@ impl Editor {
             }
             None => match crate::laravel_nav::call_at(&self.text, offset) {
                 Some((k, v)) => cx.emit(EditorEvent::LaravelGoto(k, v)),
-                None => cx.emit(EditorEvent::Status("Cannot find declaration to go to".into())),
+                None => {
+                    let msg = match self.resolver_run(|r| r.missing_class(offset)).flatten() {
+                        Some(fqn) if fqn.contains('\\') => {
+                            format!("{fqn} is not indexed. Is vendor/ installed? Run composer install")
+                        }
+                        Some(fqn) => format!("Class {fqn} not found in the project"),
+                        None => "Cannot find declaration to go to".into(),
+                    };
+                    cx.emit(EditorEvent::Status(msg));
+                }
             },
         }
     }
