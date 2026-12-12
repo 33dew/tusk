@@ -1,0 +1,9 @@
+[package]
+name = "tusk-text"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+ropey = "1.6"
+unicode-segmentation = "1.14"

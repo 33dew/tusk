@@ -1,0 +1,11 @@
+[package]
+name = "tusk-php"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+tree-sitter = "0.25"
+tree-sitter-php = "0.25"
+ignore = "0.4"
+rayon = "1.12"
