@@ -54,7 +54,14 @@ struct CompletionState {
     filtered: Vec<(usize, Vec<u32>)>,
     selected: usize,
     replace_start: usize,
-    laravel: bool,
+    mode: CompletionMode,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompletionMode {
+    Php,
+    Laravel,
+    Path,
 }
 
 struct HoverState {
@@ -1231,7 +1238,7 @@ impl Editor {
         if items.is_empty() {
             return false;
         }
-        self.completion = Some(CompletionState { items, filtered: Vec::new(), selected: 0, replace_start: range.start, laravel: true });
+        self.completion = Some(CompletionState { items, filtered: Vec::new(), selected: 0, replace_start: range.start, mode: CompletionMode::Laravel });
         self.filter_completion();
         if !explicit && self.completion.as_ref().map(|c| c.filtered.is_empty()).unwrap_or(true) {
             self.completion = None;
@@ -1240,7 +1247,40 @@ impl Editor {
         true
     }
 
+    fn is_path_file(&self) -> bool {
+        self.path.as_deref().is_some_and(crate::path_complete::applies_to)
+    }
+
+    fn path_completion(&mut self, explicit: bool, cx: &mut Context<Self>) {
+        self.completion = None;
+        let head = self.sel.head;
+        let line_start = self.text[..head].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let base = self.path.as_deref().and_then(|p| p.parent()).map(|p| p.to_path_buf());
+        if let (true, Some(q), Some(base)) = (self.sel.is_empty(), crate::path_complete::query(&self.text[line_start..head]), base) {
+            let items: Vec<CompletionItem> = crate::path_complete::entries(&base, &q.dir)
+                .into_iter()
+                .map(|(name, is_dir)| {
+                    let label = if is_dir { format!("{name}/") } else { name };
+                    let kind = if is_dir { CompletionKind::Folder } else { CompletionKind::File };
+                    CompletionItem { insert: label.clone(), label, kind, detail: String::new(), doc: None, source: String::new(), auto_import: None }
+                })
+                .collect();
+            if !items.is_empty() {
+                self.completion = Some(CompletionState { items, filtered: Vec::new(), selected: 0, replace_start: head - q.partial_len, mode: CompletionMode::Path });
+                self.filter_completion();
+                if !explicit && self.completion.as_ref().is_some_and(|c| c.filtered.is_empty()) {
+                    self.completion = None;
+                }
+            }
+        }
+        cx.notify();
+    }
+
     fn open_completion(&mut self, explicit: bool, cx: &mut Context<Self>) {
+        if self.is_path_file() {
+            self.path_completion(explicit, cx);
+            return;
+        }
         if self.laravel_completion(explicit, cx) {
             return;
         }
@@ -1254,7 +1294,7 @@ impl Editor {
             cx.notify();
             return;
         }
-        self.completion = Some(CompletionState { items: c.items, filtered: Vec::new(), selected: 0, replace_start: c.replace.start, laravel: false });
+        self.completion = Some(CompletionState { items: c.items, filtered: Vec::new(), selected: 0, replace_start: c.replace.start, mode: CompletionMode::Php });
         self.filter_completion();
         if !explicit && self.completion.as_ref().map(|c| c.filtered.is_empty()).unwrap_or(true) {
             self.completion = None;
@@ -1291,8 +1331,14 @@ impl Editor {
             CompletionKind::Class => 3,
             CompletionKind::Function => 4,
             CompletionKind::Keyword => 5,
+            CompletionKind::Folder => 6,
+            CompletionKind::File => 7,
         };
+        let keep_order = c.mode == CompletionMode::Path;
         scored.sort_by(|a, b| {
+            if keep_order {
+                return b.1.cmp(&a.1).then(a.0.cmp(&b.0));
+            }
             b.1.cmp(&a.1)
                 .then(kind_rank(c.items[a.0].kind).cmp(&kind_rank(c.items[b.0].kind)))
                 .then(c.items[a.0].label.len().cmp(&c.items[b.0].label.len()))
@@ -1304,6 +1350,10 @@ impl Editor {
 
     fn update_completion(&mut self, cx: &mut Context<Self>) {
         let Some(c) = &self.completion else { return };
+        if c.mode == CompletionMode::Path {
+            self.path_completion(false, cx);
+            return;
+        }
         let head = self.sel.head;
         if head < c.replace_start {
             self.completion = None;
@@ -1311,7 +1361,7 @@ impl Editor {
             return;
         }
         let between = self.text.get(c.replace_start..head).unwrap_or("");
-        let lv = c.laravel;
+        let lv = c.mode == CompletionMode::Laravel;
         if between.chars().any(|ch| !(is_ident(ch) || ch == '$' || ch == '\\' || (lv && matches!(ch, '.' | '-' | '/' | ':' | ' ')))) {
             self.completion = None;
             cx.notify();
@@ -1331,7 +1381,12 @@ impl Editor {
         let head = self.sel.head;
         let mut end = head;
         while let Some(ch) = self.buffer.char_at(end) {
-            if is_ident(ch) || (c.laravel && matches!(ch, '.' | '-' | '/' | ':')) {
+            let extra = match c.mode {
+                CompletionMode::Php => false,
+                CompletionMode::Laravel => matches!(ch, '.' | '-' | '/' | ':'),
+                CompletionMode::Path => crate::path_complete::is_path_char(ch) && ch != '/',
+            };
+            if is_ident(ch) || extra {
                 end += ch.len_utf8();
             } else {
                 break;
@@ -1357,6 +1412,9 @@ impl Editor {
         }
         let caret = c.replace_start + insert.len() - caret_back + shift;
         self.replace_with_sel(changes, Selection::caret(caret), EditKind::Other, cx);
+        if c.mode == CompletionMode::Path && insert.ends_with('/') {
+            self.path_completion(false, cx);
+        }
     }
 
     fn use_insertion(&self, fqn: &str) -> Option<(usize, String)> {
@@ -1452,7 +1510,16 @@ impl Editor {
     }
 
     fn after_typed(&mut self, ch: char, cx: &mut Context<Self>) {
-        if self.completion.as_ref().is_some_and(|c| c.laravel) {
+        if self.is_path_file() {
+            if crate::path_complete::is_path_char(ch) || ch == '!' {
+                self.path_completion(false, cx);
+            } else if self.completion.is_some() {
+                self.completion = None;
+                cx.notify();
+            }
+            return;
+        }
+        if self.completion.as_ref().is_some_and(|c| c.mode == CompletionMode::Laravel) {
             self.update_completion(cx);
             if self.completion.is_some() {
                 return;
@@ -1760,7 +1827,7 @@ impl Editor {
                     CompletionKind::Property | CompletionKind::Variable => t.va,
                     CompletionKind::Class => t.ty,
                     CompletionKind::Constant => t.nu,
-                    CompletionKind::Keyword => t.kw,
+                    CompletionKind::Keyword | CompletionKind::Folder | CompletionKind::File => t.kw,
                 };
                 let letter = match item.kind {
                     CompletionKind::Method => "m",
@@ -1769,7 +1836,7 @@ impl Editor {
                     CompletionKind::Class => "c",
                     CompletionKind::Function => "f",
                     CompletionKind::Constant => "k",
-                    CompletionKind::Keyword => "",
+                    CompletionKind::Keyword | CompletionKind::Folder | CompletionKind::File => "",
                 };
                 let mut label = div().flex().flex_none();
                 for (ci, ch) in item.label.chars().enumerate() {
@@ -1787,7 +1854,12 @@ impl Editor {
                     .h(px(26.))
                     .px(px(10.))
                     .when(on, |d| d.bg(t.acw))
-                    .child(if letter.is_empty() { div().size(px(16.)).flex_none() } else { sym_badge(letter, color) })
+                    .child(match item.kind {
+                        CompletionKind::Folder => div().size(px(16.)).flex_none().flex().items_center().justify_center().child(icon_sized("folder", 14., t.tx3)),
+                        CompletionKind::File => div().size(px(16.)).flex_none().flex().items_center().justify_center().child(icon_sized("files", 14., t.file_color(&item.label, false))),
+                        _ if letter.is_empty() => div().size(px(16.)).flex_none(),
+                        _ => sym_badge(letter, color),
+                    })
                     .child(label.font_family(MONO_FONT).text_size(px(12.5)))
                     .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_color(t.tx3).font_family(MONO_FONT).text_size(px(12.)).child(item.detail.clone()))
                     .child(div().flex_none().text_color(t.tx3).text_size(px(11.5)).child(item.source.rsplit('\\').next().unwrap_or("").to_string()))

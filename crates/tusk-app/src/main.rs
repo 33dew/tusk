@@ -10,6 +10,7 @@ mod laravel_nav;
 mod keymap;
 mod models;
 mod palette;
+mod path_complete;
 mod project;
 mod runtime;
 mod settings;

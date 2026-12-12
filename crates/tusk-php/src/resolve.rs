@@ -39,6 +39,8 @@ pub enum CompletionKind {
     Function,
     Variable,
     Keyword,
+    Folder,
+    File,
 }
 
 impl CompletionKind {
@@ -51,6 +53,8 @@ impl CompletionKind {
             CompletionKind::Function => "f",
             CompletionKind::Variable => "v",
             CompletionKind::Keyword => "kw",
+            CompletionKind::Folder => "d",
+            CompletionKind::File => "fi",
         }
     }
 }
