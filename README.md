@@ -33,6 +33,9 @@ Most PHP IDEs are either heavy (JVM-based) or generic editors that need a stack 
 - When the type is unknown, a chooser lists every matching declaration instead of guessing
 - Context-aware completions and parameter hints while typing call arguments
 - Optimize Imports removes unused `use` statements and sorts the rest
+- Quick fixes (⌥↩): import an unknown class, create a missing method in the right class, optimize imports
+- Pasting code copied from another PHP file adds the `use` statements it needs
+- The index is cached on disk, so reopening a project only re-parses files that changed
 - File structure view with methods, properties and their types
 
 ### Laravel
@@ -113,6 +116,7 @@ Pushing a `v*` tag runs the release workflow, which builds a universal app and p
 | Go to definition | ⌘B, F12, ⌘-click |
 | Go to implementation | ⌥⌘B |
 | Optimize imports | ⌃⌥O |
+| Quick fixes | ⌥↩ |
 | Find usages | ⌥F7 |
 | Rename symbol | ⇧F6 |
 | Split editor right | ⌥⌘\ |

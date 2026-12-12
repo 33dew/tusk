@@ -845,6 +845,7 @@ impl Index {
 pub struct ScanResult {
     pub files: Vec<(PathBuf, Vec<Symbol>)>,
     pub php_files: Vec<PathBuf>,
+    pub reused: usize,
 }
 
 pub fn php_files(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
@@ -876,11 +877,18 @@ pub fn php_files(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
 }
 
 pub fn scan(root: &Path, progress: impl Fn(usize, usize) + Sync) -> ScanResult {
+    scan_cached(root, None, progress)
+}
+
+pub fn scan_cached(root: &Path, cache_file: Option<&Path>, progress: impl Fn(usize, usize) + Sync) -> ScanResult {
+    let stamp = crate::cache::stamp();
+    let cached = cache_file.map(|f| crate::cache::load(f, &stamp)).unwrap_or_default();
     let (project, vendor) = php_files(root);
     let total = project.len() + vendor.len();
     let done = std::sync::atomic::AtomicUsize::new(0);
+    let reused = std::sync::atomic::AtomicUsize::new(0);
     let all: Vec<(PathBuf, bool)> = project.iter().map(|p| (p.clone(), false)).chain(vendor.into_iter().map(|p| (p, true))).collect();
-    let files: Vec<(PathBuf, Vec<Symbol>)> = all
+    let entries: Vec<(PathBuf, u64, u64, Vec<Symbol>)> = all
         .par_iter()
         .filter_map(|(p, is_vendor)| {
             let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -891,12 +899,29 @@ pub fn scan(root: &Path, progress: impl Fn(usize, usize) + Sync) -> ScanResult {
             if meta.len() > 2_000_000 {
                 return None;
             }
+            let (mtime, size) = crate::cache::file_stamp(&meta);
+            if let Some(c) = cached.get(p)
+                && c.mtime == mtime
+                && c.size == size
+                && c.symbols.iter().all(|s| s.vendor == *is_vendor)
+            {
+                reused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Some((p.clone(), mtime, size, c.symbols.clone()));
+            }
             let src = std::fs::read_to_string(p).ok()?;
             let syms = extract(&src, Arc::new(p.clone()), *is_vendor);
-            Some((p.clone(), syms))
+            Some((p.clone(), mtime, size, syms))
         })
         .collect();
-    ScanResult { files, php_files: project }
+    let reused = reused.into_inner();
+    if let Some(f) = cache_file
+        && reused < entries.len()
+    {
+        let refs: Vec<(PathBuf, u64, u64, &[Symbol])> = entries.iter().map(|(p, m, s, y)| (p.clone(), *m, *s, y.as_slice())).collect();
+        let _ = crate::cache::save(f, &crate::cache::encode(&stamp, &refs));
+    }
+    let files = entries.into_iter().map(|(p, _, _, y)| (p, y)).collect();
+    ScanResult { files, php_files: project, reused }
 }
 
 #[cfg(test)]

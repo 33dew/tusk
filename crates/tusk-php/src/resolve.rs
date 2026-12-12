@@ -68,6 +68,54 @@ pub struct Completions {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MethodStub {
+    pub class: String,
+    pub path: PathBuf,
+    pub name: String,
+    pub is_static: bool,
+    pub private: bool,
+    pub params: Vec<String>,
+}
+
+impl MethodStub {
+    pub fn render(&self, indent: &str) -> (String, usize) {
+        let head = format!(
+            "{indent}{} {}function {}({})\n{indent}{{\n{indent}{indent}",
+            if self.private { "private" } else { "public" },
+            if self.is_static { "static " } else { "" },
+            self.name,
+            self.params.join(", ")
+        );
+        let caret = head.len();
+        (format!("{head}\n{indent}}}\n"), caret)
+    }
+}
+
+pub fn method_insertion(src: &str, class: &Symbol, stub: &MethodStub) -> Option<(usize, String, usize)> {
+    let close = class.full_range.end.checked_sub(1)?;
+    if !src.get(close..)?.starts_with('}') {
+        return None;
+    }
+    let line_start = src[..close].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let body = &src[class.full_range.start..close];
+    let indent = body
+        .lines()
+        .skip(1)
+        .find(|l| !l.trim().is_empty())
+        .map(|l| l[..l.len() - l.trim_start().len()].to_string())
+        .filter(|i| !i.is_empty())
+        .unwrap_or_else(|| "    ".into());
+    let (text, caret) = stub.render(&indent);
+    if src[line_start..close].trim().is_empty() {
+        let empty = src[..line_start].trim_end().ends_with('{');
+        let lead = if empty { "" } else { "\n" };
+        Some((line_start, format!("{lead}{text}"), lead.len() + caret))
+    } else {
+        Some((close, format!("\n{text}"), 1 + caret))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Signature {
     pub label: String,
     pub params: Vec<Range<usize>>,
@@ -105,7 +153,7 @@ impl<'a> Resolver<'a> {
         Self { tree, src, index, path, ctx }
     }
 
-    fn node_at(&self, offset: usize) -> Option<Node<'a>> {
+    pub(crate) fn node_at(&self, offset: usize) -> Option<Node<'a>> {
         let root = self.tree.root_node();
         let n = root.descendant_for_byte_range(offset, offset)?;
         if n.start_byte() == offset && offset > 0 && !is_identifier_node(n) {
@@ -567,6 +615,121 @@ impl<'a> Resolver<'a> {
         Location { path: self.path.to_path_buf(), range: n.start_byte()..n.end_byte(), line: n.start_position().row }
     }
 
+    pub fn import_candidates(&self, offset: usize) -> Option<(String, Vec<String>)> {
+        let n = self.node_at(offset)?;
+        if n.kind() != "name" {
+            return None;
+        }
+        let p = n.parent()?;
+        if matches!(p.kind(), "qualified_name" | "namespace_name" | "relative_name") {
+            return None;
+        }
+        if matches!(p.kind(), "scoped_call_expression" | "class_constant_access_expression" | "scoped_property_access_expression")
+            && p.child_by_field_name("scope").map(|s| s.id()) != Some(n.id())
+        {
+            return None;
+        }
+        self.missing_class(offset)?;
+        let name = text(n, self.src).to_string();
+        let mut found: Vec<&Symbol> = self.index.classes().filter(|c| c.name.eq_ignore_ascii_case(&name)).collect();
+        found.sort_by_key(|c| (c.vendor, c.fqn.len()));
+        let mut fqns: Vec<String> = Vec::new();
+        for c in found {
+            if !fqns.iter().any(|f| f.eq_ignore_ascii_case(&c.fqn)) {
+                fqns.push(c.fqn.clone());
+            }
+        }
+        (!fqns.is_empty()).then_some((name, fqns))
+    }
+
+    pub fn missing_method(&self, offset: usize) -> Option<MethodStub> {
+        let n = self.node_at(offset)?;
+        if n.kind() != "name" {
+            return None;
+        }
+        let call = n.parent()?;
+        if call.child_by_field_name("name").map(|x| x.id()) != Some(n.id()) {
+            return None;
+        }
+        let here = self.enclosing_class_fqn(call);
+        let (ty, is_static) = match call.kind() {
+            "member_call_expression" | "nullsafe_member_call_expression" => (self.infer(call.child_by_field_name("object")?, 0)?, false),
+            "scoped_call_expression" => {
+                let scope = text(call.child_by_field_name("scope")?, self.src);
+                match scope.to_ascii_lowercase().as_str() {
+                    "self" | "static" => (here.clone()?, true),
+                    "parent" => return None,
+                    _ => (self.ctx.resolve_class(scope), true),
+                }
+            }
+            _ => return None,
+        };
+        let class = eloquent::base(&ty).to_string();
+        let sym = self.index.class(&class)?;
+        if sym.vendor || !matches!(sym.kind, SymbolKind::Class | SymbolKind::Trait | SymbolKind::Enum) {
+            return None;
+        }
+        let name = text(n, self.src).to_string();
+        if self.index.member(&class, &name, &[SymbolKind::Method]).is_some() || eloquent::method(self.index, &ty, &name, is_static).is_some() {
+            return None;
+        }
+        let mut params: Vec<String> = Vec::new();
+        if let Some(args) = call.child_by_field_name("arguments") {
+            let mut cur = args.walk();
+            for (i, a) in args.named_children(&mut cur).filter(|a| a.kind() == "argument").enumerate() {
+                let expr = a.named_child(a.named_child_count().saturating_sub(1));
+                let mut pname = match expr {
+                    Some(e) if e.kind() == "variable_name" => text(e, self.src).to_string(),
+                    _ => format!("$arg{}", i + 1),
+                };
+                if params.iter().any(|p| p.ends_with(&pname)) {
+                    pname = format!("{pname}{}", i + 1);
+                }
+                let literal = expr.and_then(|e| match e.kind() {
+                    "string" | "encapsed_string" | "heredoc" | "nowdoc" => Some("string".to_string()),
+                    "integer" => Some("int".to_string()),
+                    "float" => Some("float".to_string()),
+                    "boolean" => Some("bool".to_string()),
+                    "array_creation_expression" => Some("array".to_string()),
+                    _ => None,
+                });
+                let declared = expr.filter(|e| e.kind() == "variable_name").and_then(|e| self.param_type(e));
+                let ty = literal.or(declared).or_else(|| expr.and_then(|e| self.infer(e, 0)).map(|t| eloquent::base(&t).to_string()));
+                let hint = ty.and_then(|t| {
+                    let lower = t.to_ascii_lowercase();
+                    if matches!(lower.as_str(), "int" | "float" | "string" | "bool" | "array") {
+                        return Some(lower);
+                    }
+                    let short = t.rsplit('\\').next().unwrap_or(&t).to_string();
+                    let same_ns = t.rsplit_once('\\').map(|(ns, _)| ns).unwrap_or("").eq_ignore_ascii_case(sym.fqn.rsplit_once('\\').map(|(ns, _)| ns).unwrap_or(""));
+                    (same_ns && sym.path.as_path() == self.path).then_some(short)
+                });
+                params.push(match hint {
+                    Some(h) => format!("{h} {pname}"),
+                    None => pname,
+                });
+            }
+        }
+        let private = here.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(&class));
+        Some(MethodStub { class: sym.fqn.clone(), path: sym.path.as_ref().clone(), name, is_static, private, params })
+    }
+
+    fn param_type(&self, var: Node) -> Option<String> {
+        let name = text(var, self.src);
+        let mut cur = var.parent();
+        while let Some(n) = cur {
+            if matches!(n.kind(), "method_declaration" | "function_definition" | "arrow_function" | "anonymous_function") {
+                let params = n.child_by_field_name("parameters")?;
+                let mut c = params.walk();
+                let p = params.named_children(&mut c).find(|p| p.child_by_field_name("name").is_some_and(|x| text(x, self.src) == name))?;
+                let ty = text(p.child_by_field_name("type")?, self.src).trim_start_matches('?').to_ascii_lowercase();
+                return matches!(ty.as_str(), "int" | "float" | "string" | "bool" | "array").then_some(ty);
+            }
+            cur = n.parent();
+        }
+        None
+    }
+
     pub fn implementations(&self, offset: usize) -> Vec<Location> {
         let Some((_, Some(sym))) = self.target(offset) else { return Vec::new() };
         let (base, method) = if sym.kind.is_class_like() {
@@ -1014,6 +1177,35 @@ mod tests {
         let at = SERVICE.rfind("$order->customer").unwrap() + 1;
         let d = r.definition(at);
         assert_eq!(d[0].path, PathBuf::from("/p/OrderService.php"));
+    }
+
+    #[test]
+    fn quick_fixes() {
+        let src = "<?php\nnamespace App\\Services;\n\nclass Svc\n{\n    public function run(int $n)\n    {\n        $o = new Order();\n        $this->makeIt($n, 'x');\n        self::boot();\n        $this->run(1);\n    }\n}\n";
+        let mut idx = Index::new();
+        idx.update_file(PathBuf::from("/p/Order.php"), extract(MODEL, Arc::new(PathBuf::from("/p/Order.php")), false));
+        idx.update_file(PathBuf::from("/p/Svc.php"), extract(src, Arc::new(PathBuf::from("/p/Svc.php")), false));
+        let mut p = Parser::new();
+        p.set_language(&crate::syntax::language()).unwrap();
+        let t = p.parse(src, None).unwrap();
+        let r = Resolver::new(&t, src, &idx, Path::new("/p/Svc.php"));
+        let (name, fqns) = r.import_candidates(src.find("Order()").unwrap() + 1).unwrap();
+        assert_eq!(name, "Order");
+        assert_eq!(fqns, vec!["App\\Models\\Order".to_string()]);
+        assert!(r.import_candidates(src.find("Svc").unwrap()).is_none());
+
+        let stub = r.missing_method(src.find("makeIt").unwrap() + 1).unwrap();
+        assert_eq!(stub.class, "App\\Services\\Svc");
+        assert_eq!(stub.params, vec!["int $n".to_string(), "string $arg2".to_string()]);
+        assert!(stub.private && !stub.is_static);
+        assert!(r.missing_method(src.find("boot").unwrap() + 1).unwrap().is_static);
+        assert!(r.missing_method(src.find("run(1)").unwrap() + 1).is_none());
+
+        let class = idx.class("App\\Services\\Svc").unwrap();
+        let (at, text, caret) = method_insertion(src, class, &stub).unwrap();
+        let out = format!("{}{}{}", &src[..at], text, &src[at..]);
+        assert!(out.ends_with("    }\n\n    private function makeIt(int $n, string $arg2)\n    {\n        \n    }\n}\n"), "{out}");
+        assert_eq!(&out[at + caret - 8..at + caret], "        ");
     }
 
     #[test]

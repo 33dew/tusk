@@ -119,6 +119,7 @@ fn main() {
                     MenuItem::action("Go to Definition", actions::GoToDefinition),
                     MenuItem::action("Go to Implementation", actions::GoToImplementation),
                     MenuItem::separator(),
+                    MenuItem::action("Show Quick Fixes", actions::ShowFixes),
                     MenuItem::action("Optimize Imports", actions::OptimizeImports),
                     MenuItem::action("Show Completions", actions::ShowCompletions),
                 ],

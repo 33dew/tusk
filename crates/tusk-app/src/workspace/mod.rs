@@ -898,15 +898,17 @@ impl Workspace {
         }
         let (d2, t2) = (done.clone(), total.clone());
         let work = cx.background_executor().spawn(async move {
-            let res = tusk_php::index::scan(&root, |n, tot| {
+            let cache = tusk_php::cache::location(&root);
+            let res = tusk_php::index::scan_cached(&root, cache.as_deref(), |n, tot| {
                 d2.store(n, Ordering::Relaxed);
                 t2.store(tot, Ordering::Relaxed);
             });
             let mut idx = Index::new();
+            let reused = res.reused;
             for (p, syms) in res.files {
                 idx.update_file(p, syms);
             }
-            idx
+            (idx, reused)
         });
         self.index_task = Some(cx.spawn(async move |this, cx| {
             let ticker = {
@@ -922,7 +924,7 @@ impl Workspace {
                 }
             };
             let tick = cx.foreground_executor().spawn(ticker);
-            let built = work.await;
+            let (built, reused) = work.await;
             drop(tick);
             let _ = this.update(cx, |w, cx| {
                 let files = built.file_count();
@@ -938,7 +940,8 @@ impl Workspace {
                 }
                 let ms = w.indexing.as_ref().map(|i| i.started.elapsed().as_millis()).unwrap_or(0);
                 w.indexing = None;
-                w.index_summary = Some(format!("{} files · {} symbols · {:.1}s", fmt_n(files), fmt_n(syms), ms as f64 / 1000.));
+                let cached = if reused > 0 { format!(" · {} from cache", fmt_n(reused)) } else { String::new() };
+                w.index_summary = Some(format!("{} files · {} symbols · {:.1}s{cached}", fmt_n(files), fmt_n(syms), ms as f64 / 1000.));
                 cx.notify();
             });
         }));
@@ -1112,6 +1115,13 @@ impl Workspace {
             }
             EditorEvent::Status(s) => self.flash(s.clone(), Tone::Neutral, cx),
             EditorEvent::LaravelGoto(k, v) => self.laravel_goto(k, v, window, cx),
+            EditorEvent::AddMethod(stub) => {
+                self.push_history(cx);
+                if let Some(i) = self.open_file(stub.path.clone(), true, window, cx) {
+                    let stub = stub.clone();
+                    self.tabs[i].editor.update(cx, |e, cx| e.add_method(&stub, cx));
+                }
+            }
             EditorEvent::ToggleBreakpoint(row) => {
                 if let Some(p) = ed.read(cx).path.clone() {
                     self.toggle_breakpoint_at(p, *row, cx);

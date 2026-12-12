@@ -47,6 +47,7 @@ pub enum EditorEvent {
     CursorMoved,
     LaravelGoto(crate::laravel_nav::Kind, String),
     ToggleBreakpoint(usize),
+    AddMethod(tusk_php::MethodStub),
 }
 
 struct CompletionState {
@@ -56,7 +57,23 @@ struct CompletionState {
     replace_start: usize,
     mode: CompletionMode,
     targets: Vec<Location>,
+    fixes: Vec<Fix>,
 }
+
+#[derive(Clone)]
+enum Fix {
+    Import(String),
+    Method(tusk_php::MethodStub),
+    Optimize,
+}
+
+struct CopiedPhp {
+    text: String,
+    namespace: String,
+    uses: Vec<(String, String)>,
+}
+
+static LAST_COPY: std::sync::Mutex<Option<CopiedPhp>> = std::sync::Mutex::new(None);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CompletionMode {
@@ -64,6 +81,7 @@ enum CompletionMode {
     Laravel,
     Path,
     Goto,
+    Fix,
 }
 
 struct HoverState {
@@ -948,6 +966,7 @@ impl Editor {
         } else {
             self.buffer.slice(self.sel.range())
         };
+        self.remember_copy(&text);
         cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
 
@@ -965,7 +984,9 @@ impl Editor {
             cx.write_to_clipboard(ClipboardItem::new_string(self.buffer.slice(s..e)));
             self.replace(s..e, "", EditKind::Other, cx);
         } else {
-            cx.write_to_clipboard(ClipboardItem::new_string(self.buffer.slice(self.sel.range())));
+            let text = self.buffer.slice(self.sel.range());
+            self.remember_copy(&text);
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
             let r = self.sel.range();
             self.replace(r, "", EditKind::Other, cx);
         }
@@ -978,7 +999,27 @@ impl Editor {
         if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
             let text = text.replace("\r\n", "\n");
             let r = self.sel.range();
-            self.replace(r, &text, EditKind::Other, cx);
+            let imports = self.imports_for_paste(&text);
+            let mut uses = String::new();
+            let mut at = None;
+            for fqn in &imports {
+                if let Some((pos, t)) = self.use_insertion(fqn) {
+                    if at.is_none() {
+                        at = Some(pos);
+                        uses.push_str(&t);
+                    } else {
+                        uses.push_str(&format!("use {fqn};\n"));
+                    }
+                }
+            }
+            match at.filter(|a| *a <= r.start) {
+                Some(at) => {
+                    let caret = r.start + text.len() + uses.len();
+                    self.replace_with_sel(vec![(r, text), (at..at, uses)], Selection::caret(caret), EditKind::Other, cx);
+                    cx.emit(EditorEvent::Status(format!("Added {} import{}", imports.len(), if imports.len() == 1 { "" } else { "s" })));
+                }
+                None => self.replace(r, &text, EditKind::Other, cx),
+            }
         }
     }
 
@@ -1249,7 +1290,7 @@ impl Editor {
             })
             .collect();
         self.select_range(offset..offset, cx);
-        self.completion = Some(CompletionState { items, filtered: Vec::new(), selected: 0, replace_start: offset, mode: CompletionMode::Goto, targets: locs });
+        self.completion = Some(CompletionState { items, filtered: Vec::new(), selected: 0, replace_start: offset, mode: CompletionMode::Goto, targets: locs, fixes: Vec::new() });
         self.filter_completion();
         cx.emit(EditorEvent::Status("Type unknown here, choose a declaration".into()));
         cx.notify();
@@ -1269,6 +1310,10 @@ impl Editor {
     }
 
     fn optimize_imports(&mut self, _: &OptimizeImports, _: &mut Window, cx: &mut Context<Self>) {
+        self.run_optimize_imports(cx);
+    }
+
+    fn run_optimize_imports(&mut self, cx: &mut Context<Self>) {
         let Some(Some((range, new))) = self.doc.as_ref().and_then(|d| d.tree()).map(|t| tusk_php::imports::optimize(t, &self.text)) else {
             cx.emit(EditorEvent::Status("Imports are already optimized".into()));
             return;
@@ -1278,6 +1323,107 @@ impl Editor {
         let head = if head >= range.end { (head as isize - removed).max(0) as usize } else if head > range.start { range.start } else { head };
         self.replace_with_sel(vec![(range, new)], Selection::caret(head), EditKind::Other, cx);
         cx.emit(EditorEvent::Status("Imports optimized".into()));
+    }
+
+    fn show_fixes(&mut self, _: &ShowFixes, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_php() {
+            return;
+        }
+        let h = self.sel.head;
+        let (imports, method) = self.resolver_run(|r| (r.import_candidates(h), r.missing_method(h))).unwrap_or((None, None));
+        let optimize = self.doc.as_ref().and_then(|d| d.tree()).and_then(|t| tusk_php::imports::optimize(t, &self.text)).is_some();
+        let mut fixes: Vec<(Fix, CompletionItem)> = Vec::new();
+        let item = |label: String, kind: CompletionKind, detail: String| CompletionItem { insert: String::new(), label, kind, detail, doc: None, source: String::new(), auto_import: None };
+        if let Some((_, fqns)) = imports {
+            for f in fqns {
+                fixes.push((Fix::Import(f.clone()), item(format!("Import {f}"), CompletionKind::Class, "use".into())));
+            }
+        }
+        if let Some(m) = method {
+            let short = m.class.rsplit('\\').next().unwrap_or(&m.class).to_string();
+            let label = format!("Create {}method {}() in {short}", if m.is_static { "static " } else { "" }, m.name);
+            fixes.push((Fix::Method(m), item(label, CompletionKind::Method, String::new())));
+        }
+        if optimize {
+            fixes.push((Fix::Optimize, item("Optimize imports".into(), CompletionKind::Keyword, "⌃⌥O".into())));
+        }
+        if fixes.is_empty() {
+            cx.emit(EditorEvent::Status("No quick fixes here".into()));
+            return;
+        }
+        let (fixes, items): (Vec<Fix>, Vec<CompletionItem>) = fixes.into_iter().unzip();
+        self.completion = Some(CompletionState { items, filtered: Vec::new(), selected: 0, replace_start: h, mode: CompletionMode::Fix, targets: Vec::new(), fixes });
+        self.filter_completion();
+        cx.notify();
+    }
+
+    fn apply_fix(&mut self, fix: Fix, cx: &mut Context<Self>) {
+        match fix {
+            Fix::Import(fqn) => {
+                if let Some((at, text)) = self.use_insertion(&fqn) {
+                    let head = self.sel.head;
+                    let head = if at <= head { head + text.len() } else { head };
+                    self.replace_with_sel(vec![(at..at, text)], Selection::caret(head), EditKind::Other, cx);
+                    cx.emit(EditorEvent::Status(format!("Imported {fqn}")));
+                }
+            }
+            Fix::Method(stub) => {
+                if self.path.as_deref() == Some(stub.path.as_path()) {
+                    self.add_method(&stub, cx);
+                } else {
+                    cx.emit(EditorEvent::AddMethod(stub));
+                }
+            }
+            Fix::Optimize => self.run_optimize_imports(cx),
+        }
+    }
+
+    pub fn add_method(&mut self, stub: &tusk_php::MethodStub, cx: &mut Context<Self>) {
+        let Some(syms) = self.extract_symbols() else { return };
+        let Some(class) = syms.iter().find(|s| s.kind.is_class_like() && s.fqn.eq_ignore_ascii_case(&stub.class)) else {
+            cx.emit(EditorEvent::Status(format!("Cannot find class {} in this file", stub.class)));
+            return;
+        };
+        let Some((at, text, caret)) = tusk_php::method_insertion(&self.text, class, stub) else { return };
+        self.replace_with_sel(vec![(at..at, text)], Selection::caret(at + caret), EditKind::Other, cx);
+        self.select_range(at + caret..at + caret, cx);
+        cx.emit(EditorEvent::Status(format!("Created {}()", stub.name)));
+    }
+
+    fn remember_copy(&self, text: &str) {
+        let ctx = if self.is_php() { self.resolver_run(|r| (r.ctx.namespace.clone(), r.ctx.uses.iter().map(|(a, f)| (a.clone(), f.clone())).collect::<Vec<_>>())) } else { None };
+        if let Ok(mut g) = LAST_COPY.lock() {
+            *g = ctx.map(|(namespace, uses)| CopiedPhp { text: text.to_string(), namespace, uses });
+        }
+    }
+
+    fn imports_for_paste(&self, text: &str) -> Vec<String> {
+        if !self.is_php() {
+            return Vec::new();
+        }
+        let Ok(g) = LAST_COPY.lock() else { return Vec::new() };
+        let Some(c) = g.as_ref().filter(|c| c.text == text) else { return Vec::new() };
+        let word = regex::Regex::new(r"(?:^|[^\\$\w>:])([A-Z][A-Za-z0-9_]*)\b").unwrap();
+        let names: std::collections::BTreeSet<String> = word.captures_iter(text).map(|m| m[1].to_string()).collect();
+        let mut out: Vec<String> = Vec::new();
+        self.resolver_run(|r| {
+            for name in &names {
+                let lower = name.to_ascii_lowercase();
+                let fqn = match c.uses.iter().find(|(a, _)| a.eq_ignore_ascii_case(&lower)) {
+                    Some((_, f)) => f.clone(),
+                    None if !c.namespace.is_empty() => format!("{}\\{name}", c.namespace),
+                    None => continue,
+                };
+                if r.index.class(&fqn).is_none() || r.ctx.resolve_class(name).eq_ignore_ascii_case(&fqn) {
+                    continue;
+                }
+                if r.ctx.uses.contains_key(&lower) {
+                    continue;
+                }
+                out.push(fqn);
+            }
+        });
+        out
     }
 
     fn refresh_signature(&mut self) {
@@ -1302,7 +1448,7 @@ impl Editor {
         if items.is_empty() {
             return false;
         }
-        self.completion = Some(CompletionState { items, filtered: Vec::new(), selected: 0, replace_start: start - 1, mode: CompletionMode::Laravel, targets: Vec::new() });
+        self.completion = Some(CompletionState { items, filtered: Vec::new(), selected: 0, replace_start: start - 1, mode: CompletionMode::Laravel, targets: Vec::new(), fixes: Vec::new() });
         self.filter_completion();
         if self.completion.as_ref().is_some_and(|c| c.filtered.is_empty()) {
             self.completion = None;
@@ -1339,7 +1485,7 @@ impl Editor {
         if items.is_empty() {
             return false;
         }
-        self.completion = Some(CompletionState { items, filtered: Vec::new(), selected: 0, replace_start: range.start, mode: CompletionMode::Laravel, targets: Vec::new() });
+        self.completion = Some(CompletionState { items, filtered: Vec::new(), selected: 0, replace_start: range.start, mode: CompletionMode::Laravel, targets: Vec::new(), fixes: Vec::new() });
         self.filter_completion();
         if !explicit && self.completion.as_ref().map(|c| c.filtered.is_empty()).unwrap_or(true) {
             self.completion = None;
@@ -1367,7 +1513,7 @@ impl Editor {
                 })
                 .collect();
             if !items.is_empty() {
-                self.completion = Some(CompletionState { items, filtered: Vec::new(), selected: 0, replace_start: head - q.partial_len, mode: CompletionMode::Path, targets: Vec::new() });
+                self.completion = Some(CompletionState { items, filtered: Vec::new(), selected: 0, replace_start: head - q.partial_len, mode: CompletionMode::Path, targets: Vec::new(), fixes: Vec::new() });
                 self.filter_completion();
                 if !explicit && self.completion.as_ref().is_some_and(|c| c.filtered.is_empty()) {
                     self.completion = None;
@@ -1395,7 +1541,7 @@ impl Editor {
             cx.notify();
             return;
         }
-        self.completion = Some(CompletionState { items: c.items, filtered: Vec::new(), selected: 0, replace_start: c.replace.start, mode: CompletionMode::Php, targets: Vec::new() });
+        self.completion = Some(CompletionState { items: c.items, filtered: Vec::new(), selected: 0, replace_start: c.replace.start, mode: CompletionMode::Php, targets: Vec::new(), fixes: Vec::new() });
         self.filter_completion();
         if !explicit && self.completion.as_ref().map(|c| c.filtered.is_empty()).unwrap_or(true) {
             self.completion = None;
@@ -1451,7 +1597,7 @@ impl Editor {
 
     fn update_completion(&mut self, cx: &mut Context<Self>) {
         let Some(c) = &self.completion else { return };
-        if c.mode == CompletionMode::Goto {
+        if matches!(c.mode, CompletionMode::Goto | CompletionMode::Fix) {
             if self.sel.head != c.replace_start || !self.sel.is_empty() {
                 self.completion = None;
                 cx.notify();
@@ -1492,12 +1638,19 @@ impl Editor {
             cx.notify();
             return;
         }
+        if c.mode == CompletionMode::Fix {
+            if let Some(f) = c.fixes.get(*i).cloned() {
+                self.apply_fix(f, cx);
+            }
+            cx.notify();
+            return;
+        }
         let item = c.items[*i].clone();
         let head = self.sel.head;
         let mut end = head;
         while let Some(ch) = self.buffer.char_at(end) {
             let extra = match c.mode {
-                CompletionMode::Php | CompletionMode::Goto => false,
+                CompletionMode::Php | CompletionMode::Goto | CompletionMode::Fix => false,
                 CompletionMode::Laravel => matches!(ch, '.' | '-' | '/' | ':'),
                 CompletionMode::Path => crate::path_complete::is_path_char(ch) && ch != '/',
             };
@@ -1929,7 +2082,8 @@ impl Editor {
         if c.filtered.is_empty() {
             return None;
         }
-        let goto = c.mode == CompletionMode::Goto;
+        let goto = matches!(c.mode, CompletionMode::Goto | CompletionMode::Fix);
+        let action = if c.mode == CompletionMode::Fix { "apply" } else { "open" };
         let pos = self.layout.as_ref()?.cursor?;
         let t = cx.theme().clone();
         let lh = self.line_height;
@@ -2027,7 +2181,7 @@ impl Editor {
                     .border_color(t.line)
                     .text_size(px(11.5))
                     .text_color(t.tx3)
-                    .child(div().flex().gap(px(4.)).items_center().child(kbd("↵", cx)).child(if goto { "open" } else { "insert" }))
+                    .child(div().flex().gap(px(4.)).items_center().child(kbd("↵", cx)).child(if goto { action } else { "insert" }))
                     .when(!goto, |d| d.child(div().flex().gap(px(4.)).items_center().child(kbd("⇥", cx)).child("replace")))
                     .child(div().flex().gap(px(4.)).items_center().child(kbd("esc", cx)).child("close")),
             );
@@ -2307,6 +2461,7 @@ impl Render for Editor {
             .on_action(cx.listener(Self::go_to_definition))
             .on_action(cx.listener(Self::go_to_implementation))
             .on_action(cx.listener(Self::optimize_imports))
+            .on_action(cx.listener(Self::show_fixes))
             .on_action(cx.listener(Self::show_completions))
             .on_action(cx.listener(Self::escape))
             .on_action(cx.listener(Self::save_action))
